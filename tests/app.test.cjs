@@ -2,7 +2,7 @@ const {test,afterEach}=require('node:test'),assert=require('node:assert/strict')
 const opened=[];afterEach(()=>{for(const w of opened.splice(0))w.close();});
 const html=fs.readFileSync('index.html','utf8').replace(/<script src="[^"]+"><\/script>/g,'');
 const sample=()=>({id:'test-1',date:'2026-09-01',type:'income',amount:10,gelAmount:0,desc:'Test',source:'Work',category:'Test'});
-async function boot(legacy){const d=new JSDOM(html,{url:'https://finance.test/',runScripts:'dangerously',beforeParse(w){Object.defineProperty(w,'crypto',{value:webcrypto});w.TextEncoder=TextEncoder;w.indexedDB=new IDBFactory();w.alert=msg=>w.lastAlert=msg;w.scrollTo=()=>{};w.confirm=()=>true;if(legacy!==undefined){w.localStorage.setItem('finance_final_data_v6',typeof legacy==='string'?legacy:JSON.stringify(legacy));w.localStorage.setItem('finance_final_reminders_v6','[]');}}});const w=d.window;opened.push(w);w.eval(fs.readFileSync('storage.js','utf8'));for(const file of ['reminder-core.js','app.js','experience.js']){const script=w.document.createElement('script');script.textContent=fs.readFileSync(file,'utf8');w.document.body.append(script);}for(let i=0;i<100&&!w.document.getElementById('storageBanner').textContent.includes('შენახულია')&&w.document.getElementById('setupGate').hidden;i++)await new Promise(r=>setTimeout(r,5));return {w,close:()=>w.close()};}
+async function boot(legacy,configure){const d=new JSDOM(html,{url:'https://finance.test/',runScripts:'dangerously',beforeParse(w){Object.defineProperty(w,'crypto',{value:webcrypto});w.TextEncoder=TextEncoder;w.indexedDB=new IDBFactory();w.alert=msg=>w.lastAlert=msg;w.scrollTo=()=>{};w.confirm=()=>true;if(configure)configure(w);if(legacy!==undefined){w.localStorage.setItem('finance_final_data_v6',typeof legacy==='string'?legacy:JSON.stringify(legacy));w.localStorage.setItem('finance_final_reminders_v6','[]');}}});const w=d.window;opened.push(w);w.eval(fs.readFileSync('storage.js','utf8'));for(const file of ['reminder-core.js','app.js','sync-core.js','device-sync.js','experience.js']){const script=w.document.createElement('script');script.textContent=fs.readFileSync(file,'utf8');w.document.body.append(script);}for(let i=0;i<100&&!w.document.getElementById('storageBanner').textContent.includes('შენახულია')&&w.document.getElementById('setupGate').hidden;i++)await new Promise(r=>setTimeout(r,5));return {w,close:()=>w.close()};}
 test('legacy migration preserves records, empty reminders, settings; never injects old bundled history',async()=>{const {w,close}=await boot([sample()]);assert.match(w.document.getElementById('storageBanner').textContent,/შენახულია/);const e=JSON.parse(w.localStorage.getItem('finance_v7_mirror'));const s=JSON.parse(e.payload);assert.equal(s.data[0].id,'test-1');assert.deepEqual(s.reminders,[]);assert.equal(w.localStorage.getItem('finance_final_data_v6'),JSON.stringify([sample()]));close();});
 test('corrupt legacy data blocks writes and is never replaced',async()=>{const {w,close}=await boot('{bad');assert.equal(w.document.getElementById('setupGate').hidden,false);assert.equal(w.localStorage.getItem('finance_v7_mirror'),null);assert.equal(w.localStorage.getItem('finance_final_data_v6'),'{bad');close();});
 test('save, delete, trash restore, undo and reloadable backups use one store',async()=>{const {w,close}=await boot([sample()]);w.openEntry();w.document.getElementById('entryDate').value='2026-10-01';w.document.getElementById('entryAmount').value='22.55';await w.saveEntry();let s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);assert.equal(w.document.getElementById('entryModal').style.display,'none');await w.deleteEntry('test-1');s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,1);assert.equal(s.trash.length,1);await w.restoreTrash(0);s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);await w.undoLast();s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.trash.length,1);assert.equal(s.data.length,1);close();});
@@ -10,9 +10,98 @@ test('save failure leaves editor and original data intact',async()=>{const {w,cl
 test('GEL reminders create GEL expenses once; status reset keeps ledger',async()=>{const {w,close}=await boot([sample()]);w.openReminderEditor();for(const [id,val]of [['reminderName','GEL bill'],['reminderDay','1'],['reminderAmount','30'],['reminderCurrency','GEL']])w.document.getElementById(id).value=val;await w.saveReminderEditor();let s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);const id=s.reminders[0].id;await w.markReminderPaid(id);await w.markReminderPaid(id);s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);assert.equal(s.data[1].type,'georgia_expense');await w.togglePaid(id);s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);assert.equal(Object.keys(s.reminderPaid).length,0);close();});
 test('invalid new date rejected; historical bad date remains visible',async()=>{const bad={...sample(),date:'2026-02-31'};const {w,close}=await boot([bad]);assert.match(w.document.getElementById('overview').textContent,/1 ძველ ჩანაწერს/);w.openEntry();w.document.getElementById('entryDate').value='';w.document.getElementById('entryAmount').value='50';await w.saveEntry();assert.match(w.lastAlert,/სწორი თარიღი/);close();});
 test('cloud never treats legacy or opaque responses as verified',async()=>{const {w,close}=await boot([sample()]);w.AbortSignal=AbortSignal;w.localStorage.setItem('finance_final_cloud_v6','https://script.google.com/macros/s/TEST/exec');w.localStorage.setItem('finance_final_cloud_v6_token','test-not-a-secret');let count=0;w.fetch=async()=>{count++;return {ok:true,json:async()=>({ok:true})}};await w.syncCloud(true);assert.equal(count,1);assert.equal(w.localStorage.getItem('finance_v7_cloud_ack'),null);assert.match(w.document.getElementById('protectionCards').textContent,/განახლება/);close();});
-test('cloud ack must match backup ID and checksum',async()=>{const {w,close}=await boot([sample()]);w.AbortSignal=AbortSignal;w.localStorage.setItem('finance_final_cloud_v6','https://script.google.com/macros/s/TEST/exec');w.localStorage.setItem('finance_final_cloud_v6_token','test-not-a-secret');w.fetch=async(url,opts)=>({ok:true,json:async()=>opts?.method==='POST'?{ok:true,protocol:2,backupId:'wrong',sha256:'wrong'}:{protocol:2}});await w.syncCloud(true);assert.equal(w.localStorage.getItem('finance_v7_cloud_ack'),null);w.fetch=async(url,opts)=>({ok:true,json:async()=>{if(opts?.method==='POST'){const e=JSON.parse(opts.body).backup;return {ok:true,protocol:2,backupId:e.backupId,sha256:e.sha256};}return {protocol:2};}});await w.syncCloud(true);assert.equal(w.localStorage.getItem('finance_v7_cloud_ack'),JSON.parse(w.localStorage.getItem('finance_v7_mirror')).backupId);close();});
+test('cloud ack must match backup ID and checksum',async()=>{
+ const {w}=await boot([sample()],w=>{w.localStorage.setItem('finance_final_cloud_v6','https://script.google.com/macros/s/TEST/exec');w.localStorage.setItem('finance_v7_cloud_ack','previous-verified-id');});
+ w.AbortSignal=AbortSignal;w.localStorage.setItem('finance_final_cloud_v6_token','test-not-a-secret');
+ w.fetch=async(url,opts)=>({ok:true,json:async()=>opts?.method==='POST'?{ok:true,protocol:2,backupId:'wrong',sha256:'wrong'}:{protocol:2}});
+ await w.syncCloud(true);
+ assert.equal(w.localStorage.getItem('finance_v7_cloud_ack'),'previous-verified-id');
+ w.fetch=async(url,opts)=>({ok:true,json:async()=>{if(opts?.method==='POST'){const e=JSON.parse(opts.body).backup;return {ok:true,protocol:2,backupId:e.backupId,sha256:e.sha256};}return {protocol:2};}});
+ await w.syncCloud(true);
+ assert.equal(w.localStorage.getItem('finance_v7_cloud_ack'),JSON.parse(w.localStorage.getItem('finance_v7_mirror')).backupId);
+});
 test('account shortcuts preselect expense and direct GEL income saves without changing debit',async()=>{const {w}=await boot([sample()]);const doc=w.document;w.openAccountEntry('debit');assert.equal(doc.getElementById('entryType').value,'debit_expense');w.openAccountEntry('credit');assert.equal(doc.getElementById('entryType').value,'credit_expense');w.openAccountEntry('georgia');w.setGeorgiaType('georgia_income',doc.getElementById('accountSwitch').lastElementChild);doc.getElementById('entryDate').value='2026-11-06';doc.getElementById('entryAmount').value='30';const before=w.currentBalances();await w.saveEntry();const after=w.currentBalances();assert.equal(after.debit,before.debit);assert.equal(after.credit,before.credit);assert.equal(after.georgia,before.georgia+30);w.showPage('reports');assert.equal(doc.getElementById('homePage').hidden,true);assert.equal(doc.getElementById('reportsPage').hidden,false);assert.equal(doc.getElementById('bottomNav'),null);w.openEntry();assert.equal(doc.getElementById('accountSwitch'),null);});
 test('opening balance edit preserves ledger and creates restorable version',async()=>{const {w}=await boot([sample()]);w.openReconcile();for(const [id,v]of [['baseDate','2026-10-31'],['baseDebit','1000'],['baseCredit','200'],['baseGeorgia','500']])w.document.getElementById(id).value=v;await w.saveBase();const s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,1);assert.deepEqual(s.base,{as_of:'2026-10-31',debit:1000,credit:200,georgia:500});assert.equal(w.currentBalances().debit,1000);await w.undoLast();const restored=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(restored.data.length,1);assert.notDeepEqual(restored.base,s.base);});
 test('compact bill details mark-only cannot duplicate an existing expense',async()=>{const {w}=await boot([sample()]);w.openReminderEditor();for(const [id,val]of [['reminderName','Test rent'],['reminderDay','1'],['reminderAmount','30'],['reminderCurrency','USD']])w.document.getElementById(id).value=val;await w.saveReminderEditor();const snapshot=()=>JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);const id=snapshot().reminders[0].id,month=w.todayStr().slice(0,7);w.openReminderDetails(id,month);w.document.getElementById('billAlreadyRecorded').checked=true;w.updateBillAction();assert.equal(w.document.getElementById('billAmount').disabled,true);await w.payReminderDetail(id,month);assert.equal(snapshot().data.length,1);assert.equal(snapshot().reminderPaid[month+'-'+id].manual,true);assert.doesNotMatch(w.document.getElementById('remFeatureNext').textContent,/გადახდილია/);w.openReminderManager('paid');assert.match(w.document.getElementById('reminderManager').textContent,/Test rent/);});
-test('cloud save shows inline progress, locks credentials during request and reports verified result',async()=>{const {w}=await boot([sample()]);w.AbortSignal=AbortSignal;const d=w.document;d.getElementById('cloudUrl').value='https://script.google.com/macros/s/TEST/exec';d.getElementById('cloudToken').value='test-not-a-secret';let release;w.fetch=(url,opts)=>!opts?.method?new Promise(r=>release=()=>r({ok:true,json:async()=>({protocol:3})})):Promise.resolve({ok:true,json:async()=>{const e=JSON.parse(opts.body).backup;return{ok:true,protocol:3,backupId:e.backupId,sha256:e.sha256,destinations:{google:{verified:true},dropbox:{verified:true,sha256:e.sha256}}}}});const pending=w.saveCloudUrl();assert.equal(d.getElementById('saveCloudButton').disabled,true);assert.equal(d.getElementById('cloudToken').disabled,true);assert.match(d.getElementById('cloudInlineStatus').textContent,/დაელოდე/);release();await pending;assert.equal(d.getElementById('saveCloudButton').disabled,false);assert.equal(d.getElementById('cloudToken').disabled,false);assert.match(d.getElementById('cloudInlineStatus').textContent,/დადასტურებულია/);assert.match(d.getElementById('storageBanner').textContent,/3\/3/);});
+test('cloud save locks credentials while verifying and safely creates a first backup',async()=>{
+ const {w}=await boot([sample()]);w.AbortSignal=AbortSignal;const d=w.document;
+ d.getElementById('cloudUrl').value='https://script.google.com/macros/s/TEST/exec';
+ d.getElementById('cloudToken').value='test-not-a-secret';
+ let release;
+ w.fetch=(url,opts)=>!opts?.method?new Promise(r=>release=()=>r({ok:true,json:async()=>({protocol:3,deviceSync:1})})):
+ Promise.resolve({ok:true,json:async()=>{
+  const body=JSON.parse(opts.body);
+  if(body.action==='sync-read')return {ok:true,deviceSync:1,enabled:false,hasBackup:false};
+  assert.equal(body.initialOnly,true);
+  const e=body.backup;
+  return {ok:true,protocol:3,backupId:e.backupId,sha256:e.sha256,destinations:{google:{verified:true},dropbox:{verified:true,sha256:e.sha256}}};
+ }});
+ const pending=w.saveCloudUrl();
+ assert.equal(d.getElementById('saveCloudButton').disabled,true);
+ assert.equal(d.getElementById('cloudToken').disabled,true);
+ assert.match(d.getElementById('cloudInlineStatus').textContent,/დაელოდე/);
+ release();
+ await pending;
+ assert.equal(d.getElementById('saveCloudButton').disabled,false);
+ assert.equal(d.getElementById('cloudToken').disabled,false);
+ assert.match(d.getElementById('cloudInlineStatus').textContent,/დადასტურებულია/);
+ assert.match(d.getElementById('storageBanner').textContent,/3\/3/);
+});
 test('Dropbox setup rejects untrusted redirects and leaves the ledger untouched',async()=>{const {w}=await boot([sample()]);w.AbortSignal=AbortSignal;const before=w.localStorage.getItem('finance_v7_mirror');w.localStorage.setItem('finance_final_cloud_v6','https://script.google.com/macros/s/TEST/exec');w.localStorage.setItem('finance_final_cloud_v6_token','test-not-a-secret');w.fetch=async()=>({ok:true,json:async()=>({ok:true,authorizeUrl:'https://attacker.test/'})});await w.connectDropbox();assert.match(w.lastAlert,/უსაფრთხო მისამართი/);assert.equal(w.localStorage.getItem('finance_v7_mirror'),before);assert.equal(w.document.getElementById('connectDropboxButton').disabled,false);});
+
+test('new phone restores the cloud ledger then both devices sync offline edits and detect collisions',async()=>{
+ const backend=require('./mock-backend.cjs')();
+ const url='https://script.google.com/macros/s/TESTDEPLOYMENTTEST/exec';
+ const cloudKey='finance_final_cloud_v6';
+ const envelope=w=>JSON.parse(w.localStorage.getItem('finance_v7_mirror'));
+ const ledger=w=>JSON.parse(envelope(w).payload);
+ const requests=[];
+ const mockFetch=(url,opts)=>({ok:true,json:async()=>{
+  if(opts?.method!=='POST')return {protocol:3,deviceSync:1};
+  const body=JSON.parse(opts.body);
+  requests.push(body);
+  return backend.post(body);
+ }});
+ const {w:old}=await boot([sample()],w=>{w.localStorage.setItem(cloudKey,url);w.localStorage.setItem('finance_v7_cloud_ack','previous-backup');});
+ old.AbortSignal=AbortSignal;
+ old.fetch=mockFetch;
+ old.localStorage.setItem(cloudKey+'_token','T'.repeat(32));
+ old.openSettings();
+ await old.openSyncInvite();
+ const invite=old.document.getElementById('inviteCode').value;
+ assert.match(invite,/^FINANCE1:/);
+ assert.equal(backend.files.size,1);
+ const {w:phone}=await boot(undefined,w=>{w.AbortSignal=AbortSignal;w.fetch=mockFetch;});
+ assert.equal(phone.document.getElementById('setupGate').hidden,false);
+ const beforeJoin=requests.length;
+ phone.openSyncJoin();
+ phone.document.getElementById('joinCode').value=invite;
+ await phone.joinDeviceSync();
+ assert.equal(phone.document.getElementById('setupGate').hidden,true);
+ assert.deepEqual(ledger(phone),ledger(old));
+ assert.ok(phone.localStorage.getItem(cloudKey+'_token').startsWith('device-'));
+ assert.ok(!requests.slice(beforeJoin).some(r=>r.backup),'new phone must read first, never upload an empty ledger');
+ old.closeModal('toolsModal');
+ old.closeModal('settingsModal');
+ await old.mutate('entry',s=>s.data.push({...sample(),id:'old-entry'}));
+ await phone.mutate('entry',s=>s.data.push({...sample(),id:'new-entry'}));
+ await old.syncCloud(true);
+ await phone.syncCloud(true);
+ await old.syncCloud(true);
+ assert.deepEqual(ledger(old).data.map(e=>e.id).sort(),['new-entry','old-entry','test-1']);
+ assert.deepEqual(ledger(old),ledger(phone));
+ await old.mutate('entry',s=>s.data.find(x=>x.id==='test-1').amount=15);
+ await phone.mutate('entry',s=>s.data.find(x=>x.id==='test-1').amount=25);
+ await old.syncCloud(true);
+ await phone.syncCloud(true);
+ assert.equal(ledger(phone).data.find(x=>x.id==='test-1').amount,25);
+ assert.equal(ledger(old).data.find(x=>x.id==='test-1').amount,15);
+ assert.equal(phone.document.getElementById('syncReviewButton').hidden,false);
+ phone.reviewDeviceSync();
+ phone.document.getElementById('syncChoice0').value='local';
+ await phone.applySyncReview();
+ await old.syncCloud(true);
+ assert.equal(ledger(old).data.find(x=>x.id==='test-1').amount,25);
+ assert.deepEqual(ledger(old),ledger(phone));
+ assert.match(old.document.getElementById('storageBanner').textContent,/3\/3/);
+});

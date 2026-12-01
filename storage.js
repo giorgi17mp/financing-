@@ -30,16 +30,19 @@ class Store{
  if(primary){await unpack(primary);if(mirror&&mirror.revision>primary.revision)throw Error('ასლების ვერსიები განსხვავდება. ჯერ გაიტანე ორივე ასლი და შეამოწმე.');this.current=primary;this.writeMirror(primary);return unpack(primary);}
  if(mirror)throw Error('ძირითადი საცავი ცარიელია. მეორე ასლი ხელმისაწვდომია ექსპორტისთვის; ავტომატური ჩანაცვლება შეჩერებულია.');return null;}
  writeMirror(e){try{this.local.setItem(KEY,JSON.stringify(e));if(this.local.getItem(KEY)!==JSON.stringify(e))throw Error();this.mirrorWarning='';}catch(err){this.mirrorWarning='შენახულია ძირითად საცავში; მეორე ასლი ვერ შეიქმნა — ჩამოტვირთე Backup';}}
- async commit(state,reason='edit'){
+ async commit(state,reason='edit',syncBase){
  const expected=this.current?.revision||0, e=await pack(clone(state),expected+1,reason);
+ const inherited=this.current?.syncBase;
+ if(syncBase)e.syncBase={...syncBase,revision:e.revision};
+ else if(inherited)e.syncBase=inherited;
  let tx;try{tx=this.db.transaction(['current','history'],'readwrite',{durability:'strict'});}catch(err){if(err.name!=='TypeError')throw err;tx=this.db.transaction(['current','history'],'readwrite');}const finished=done(tx),cur=tx.objectStore('current'),hist=tx.objectStore('history');let conflict=false;
- const r=cur.get('state');r.onsuccess=()=>{if((r.result?.revision||0)!==expected){conflict=true;tx.abort();return;}cur.put(e,'state');hist.put(e);};
+ const r=cur.get('state');r.onsuccess=()=>{if((r.result?.revision||0)!==expected||r.result?.backupId!==this.current?.backupId){conflict=true;tx.abort();return;}cur.put(e,'state');hist.put(e);};
  try{await finished;}catch(err){if(conflict)throw Error('სხვა ფანჯარაში შეიცვალა მონაცემები. ეს ცვლილება არ შენახულა. გაიტანე ასლი და განაახლე გვერდი.');throw err;}
  this.current=e;this.writeMirror(e);return clone(state);
  }
  async history(){const rows=await request(this.db.transaction('history').objectStore('history').getAll());return rows.sort((a,b)=>b.revision-a.revision);}
  async prune(){// Keep recent changes, daily checkpoints and every import/migration.
- const rows=await this.history(),days=new Set(),keep=new Set(rows.slice(0,80).map(x=>x.backupId));for(const e of rows){const day=e.at.slice(0,10);if(days.size<60&&!days.has(day)){keep.add(e.backupId);days.add(day);}if(/migration|import|reconcile/.test(e.reason))keep.add(e.backupId);}
+ const rows=await this.history(),days=new Set(),keep=new Set(rows.slice(0,80).map(x=>x.backupId));for(const e of rows){const day=e.at.slice(0,10);if(days.size<60&&!days.has(day)){keep.add(e.backupId);days.add(day);}if(/migration|import|reconcile|sync-resolution/.test(e.reason))keep.add(e.backupId);}
  const tx=this.db.transaction('history','readwrite'),finished=done(tx);for(const e of rows)if(!keep.has(e.backupId))tx.objectStore('history').delete(e.backupId);await finished;
  }
 }

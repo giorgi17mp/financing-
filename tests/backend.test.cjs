@@ -1,5 +1,5 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),crypto=require('node:crypto');const R=require('../reminder-core.js');
-function backend({dropbox=true,dbFail=false,dbCorrupt=false}={}){const map=new Map([['FINANCE_TOKEN','T'.repeat(32)],['FIREBASE_SERVICE_ACCOUNT',JSON.stringify({project_id:'finance-test'})]]),files=new Map(),dbfiles=new Map(),requests=[];if(dropbox){map.set('DROPBOX_APP_KEY','test');map.set('DROPBOX_APP_SECRET','test');map.set('DROPBOX_REFRESH_TOKEN','test');}const props={getProperty:k=>map.get(k)||null,setProperty:(k,v)=>{map.set(k,v);},deleteProperty:k=>map.delete(k)};const file=(name,text)=>{const id='f'+files.size,f={name,text,id,description:'',getName(){return this.name},getId(){return this.id},getBlob(){return {getDataAsString:()=>this.text}},setDescription(x){this.description=x},getDescription(){return this.description}};files.set(id,f);return f;};const iter=arr=>({hasNext:()=>arr.length>0,next:()=>arr.shift()}),folder={getId:()=> 'folder',getFilesByName:n=>iter([...files.values()].filter(f=>f.name===n)),createFile:(n,s)=>file(n,s),getFiles:()=>iter([...files.values()])};const resp=(code,text)=>({getResponseCode:()=>code,getContentText:()=>typeof text==='string'?text:JSON.stringify(text)});const sandbox={console,Date,JSON,Math,Number,Error,ContentService:{MimeType:{JSON:'json'},createTextOutput:text=>({text,setMimeType(){return this}})},PropertiesService:{getScriptProperties:()=>props},LockService:{getScriptLock:()=>({waitLock(){},tryLock:()=>true,hasLock:()=>true,releaseLock(){}})},ScriptApp:{getProjectTriggers:()=>[{getHandlerFunction:()=> 'financeHourly'}]},DriveApp:{getFolderById:()=>folder,createFolder:()=>folder,getFileById:id=>files.get(id)},MimeType:{PLAIN_TEXT:'text'},CacheService:{getScriptCache:()=>({get:()=> 'cached-test-token',put(){}})},Utilities:{DigestAlgorithm:{SHA_256:'sha256'},Charset:{UTF_8:'utf8'},computeDigest:(a,s)=>[...crypto.createHash('sha256').update(s).digest()],newBlob:s=>({getBytes:()=>[...Buffer.from(s)]}),formatDate:(d,z,format)=>format==='H'?'10':'2026-11-06'},UrlFetchApp:{fetch:(url,options)=>{requests.push({url,options});if(url.endsWith('/files/upload')){if(dbFail)return resp(503,{});const path=JSON.parse(options.headers['Dropbox-API-Arg']).path;if(dbfiles.has(path))return resp(409,{});dbfiles.set(path,Buffer.from(options.payload).toString());return resp(200,{});}if(url.endsWith('/files/download')){const path=JSON.parse(options.headers['Dropbox-API-Arg']).path;return resp(200,dbCorrupt?'{}':dbfiles.get(path));}if(url.includes('fcm.googleapis.com'))return resp(200,{name:'accepted'});throw Error('unexpected URL '+url);}}};const c=vm.createContext(sandbox);vm.runInContext(fs.readFileSync('GoogleDriveBackupV3.gs','utf8'),c);return {c,map,files,dbfiles,requests,post:x=>JSON.parse(c.doPost({postData:{contents:JSON.stringify({token:'T'.repeat(32),...x})}}).text)};}
+const backend=require('./mock-backend.cjs');
 const state=()=>({data:[],base:{as_of:'2026-11-01',debit:0,credit:0,georgia:0},reminders:[{id:'bill',day:1,amount:50,currency:'USD',name:'Private bill'}],reminderPaid:{},settings:{reminderTrackingStart:'2026-11',notifications:{enabled:true,leadDays:[3,1,0],hour:9,timezone:'America/New_York'}}});
 const backup=(s=state(),id='test-backup-001',at='2026-11-06T13:00:00Z')=>{const payload=JSON.stringify(s);return {format:'finance-v7',revision:1,backupId:id,at,payload,sha256:crypto.createHash('sha256').update(payload).digest('hex')};};
 test('backend confirms Drive and Dropbox independently and retries idempotently',()=>{const b=backend(),x=backup();let r=b.post({backup:x});assert.equal(r.destinations.google.verified,true);assert.equal(r.destinations.dropbox.verified,true);assert.equal(b.files.size,1);assert.equal(b.dbfiles.size,1);r=b.post({backup:x});assert.equal(r.destinations.dropbox.verified,true);assert.equal(b.files.size,1);assert.equal(b.dbfiles.size,1);});
@@ -9,3 +9,42 @@ test('delayed older snapshot never becomes latest schedule',()=>{const b=backend
 test('hourly alerts deduplicate accepted sends, omit private bill name and amount',()=>{const b=backend();b.map.set('FINANCE_DEVICES',JSON.stringify({phone:{token:'test-device-token'}}));b.post({backup:backup()});b.c.financeHourly();b.c.financeHourly();const sends=b.requests.filter(r=>r.url.includes('fcm.googleapis.com'));assert.equal(sends.length,1);const text=sends[0].options.payload;assert.ok(!text.includes('Private bill'));assert.ok(!text.includes('50'));});
 test('paid or disabled notifications produce no push',()=>{for(const disabled of [true,false]){const b=backend(),s=state();b.map.set('FINANCE_DEVICES',JSON.stringify({phone:{token:'test-device-token'}}));if(disabled)s.settings.notifications.enabled=false;else s.reminderPaid['2026-11-bill']=true;b.post({backup:backup(s)});b.c.financeHourly();assert.equal(b.requests.filter(r=>r.url.includes('fcm.googleapis.com')).length,0);}});
 test('server and UI calendar agree across rollover and clamped February dates',()=>{const b=backend(),s=state();s.reminders[0].day=31;s.settings.reminderTrackingStart='2026-01';for(const today of ['2026-01-30','2026-02-01','2026-02-27','2026-03-02']){const client=R.alerts(s,today).map(i=>[i.key,i.due,i.days]);const server=JSON.parse(JSON.stringify(b.c.alertItems_(s,today))).map(i=>[i.key,i.due,i.days]);assert.deepEqual(server,client);}});
+test('device pairing is explicit, private, one-time and revocable',()=>{
+ const b=backend(),first=backup();
+ b.post({backup:first});
+ assert.equal(b.post({action:'sync-read'}).enabled,false);
+ assert.equal(b.post({action:'sync-pair-create',expectedId:'stale',expectedSha:first.sha256}).ok,false);
+ const activation=b.post({action:'sync-pair-create',expectedId:first.backupId,expectedSha:first.sha256});
+ assert.match(activation.code,/^[0-9a-f]{32}$/);
+ assert.ok(!JSON.stringify([...b.map.values()]).includes(activation.code));
+ assert.equal(b.post({action:'sync-read',token:'invalid'}).backup,undefined);
+ const join=b.post({action:'sync-pair-claim',token:'',code:activation.code});
+ assert.match(join.deviceToken,/^device-[0-9a-f]{64}$/);
+ assert.equal(b.post({action:'sync-pair-claim',token:'',code:activation.code}).ok,false);
+ assert.equal(b.post({action:'dropbox-connect',token:join.deviceToken}).error,'unauthorized');
+ assert.equal(b.post({action:'sync-pair-create',token:join.deviceToken}).error,'unauthorized');
+ assert.deepEqual(b.post({action:'sync-read',token:join.deviceToken}).backup,first);
+ b.post({action:'sync-revoke-all'});
+ assert.equal(b.post({action:'sync-read',token:join.deviceToken}).error,'unauthorized');
+});
+test('concurrent stale or legacy writes cannot move the shared Drive head',()=>{
+ const b=backend(),first=backup();
+ b.post({backup:first});
+ b.post({action:'sync-pair-create',expectedId:first.backupId,expectedSha:first.sha256});
+ const newState=state();newState.base.debit=42;
+ const next=backup(newState,'test-backup-002','2026-11-05T13:00:00Z');
+ const ahead=backup(state(),'test-backup-003','2026-12-05T13:00:00Z');
+ const write=x=>b.post({action:'sync-write',expectedId:first.backupId,expectedSha:first.sha256,backup:x});
+ assert.equal(write(next).destinations.dropbox.verified,true);
+ assert.equal(write(next).backupId,next.backupId);
+ assert.equal(write(ahead).retry,true);
+ assert.equal(b.post({backup:ahead}).ok,false);
+ assert.equal(b.files.size,3);
+ assert.equal(b.dbfiles.size,2);
+ const read=b.post({action:'sync-read',baseId:first.backupId});
+ assert.deepEqual(read.backup,next);
+ assert.deepEqual(read.base,first);
+ const unchanged=b.post({action:'sync-read',knownId:next.backupId,knownSha:next.sha256});
+ assert.equal(unchanged.backup,undefined);
+ assert.equal(unchanged.destinations.dropbox.verified,true);
+});

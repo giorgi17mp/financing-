@@ -1,0 +1,401 @@
+/* Synchronize the existing local ledger against the same private Drive backups. */
+'use strict';
+const SYNC_ACK='finance_device_sync_ack', URL_PATTERN=/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
+const GOOGLE_ACK='finance_v7_cloud_ack', DROPBOX_ACK='finance_v8_dropbox_ack', DROPBOX_ERROR='finance_v8_dropbox_error';
+let syncConnectionUrl=safeGet(CLOUD_KEY), syncStatus='', syncEnabled=false, syncReview=null;
+let syncTimer, syncLastCheck=0, syncDraftInvite=null, syncPhysicalBusy=false;
+let legacyConnectionProven=!!(syncConnectionUrl&&safeGet(GOOGLE_ACK));
+const syncEndpointId=url=>url.split('/')[5];
+
+function clearSyncAcknowledgements(){
+ for(const key of [SYNC_ACK,GOOGLE_ACK,DROPBOX_ACK,DROPBOX_ERROR])localStorage.removeItem(key);
+ legacyConnectionProven=false;
+ syncEnabled=false;
+ syncCapability=null;
+ syncReview=null;
+ syncLastCheck=0;
+}
+async function cloudRequest(body,connection={}){
+ const url=connection.url??safeGet(CLOUD_KEY),token=connection.token??safeGet(CLOUD_KEY+'_token');
+ if(!URL_PATTERN.test(url)||(!token&&body.action!=='sync-pair-claim'))
+  throw Error('ჯერ დააკავშირე ტელეფონი პარამეტრებიდან.');
+ const res=await fetch(url,{
+  method:'POST',credentials:'omit',headers:{'Content-Type':'text/plain;charset=utf-8'},
+  body:JSON.stringify({...body,token}),signal:AbortSignal.timeout(45000)
+ });
+ if(!res.ok)throw Error('სერვერთან კავშირი ვერ შესრულდა');
+ const out=await res.json();
+ if(!out.ok)throw Error(out.error==='unauthorized'?'კავშირი აღარ მოქმედებს. ხელახლა დააკავშირე ტელეფონი.':out.error||'სერვერმა ოპერაცია ვერ დაადასტურა');
+ return out;
+}
+function queueDeviceSync(delay=1200){
+ clearTimeout(syncTimer);
+ syncTimer=setTimeout(()=>void syncCloud(false,true),delay);
+}
+function ackCopies(local,sha,destinations){
+ if(destinations?.google?.verified!==true||destinations.google.sha256!==sha)
+  throw Error('Google Drive ასლი ვერ დადასტურდა');
+ localStorage.setItem(GOOGLE_ACK,local.backupId);
+ localStorage.setItem('finance_v7_cloud_at',new Date().toISOString());
+ if(destinations.dropbox?.verified===true&&destinations.dropbox.sha256===sha){
+  localStorage.setItem(DROPBOX_ACK,local.backupId);
+  localStorage.removeItem(DROPBOX_ERROR);
+ }else{
+  localStorage.removeItem(DROPBOX_ACK);
+  localStorage.setItem(DROPBOX_ERROR,destinations.dropbox?.error||'Dropbox-ის ასლი ჯერ შესამოწმებელია');
+ }
+ cloudMessage='Google Drive ასლი დადასტურებულია';
+}
+function acknowledgeSync(local,head,destinations){
+ localStorage.setItem(SYNC_ACK,JSON.stringify({url:syncConnectionUrl,id:head.backupId,sha:head.sha256,revision:local.revision}));
+ ackCopies(local,head.sha256,destinations);
+ syncStatus='სინქრონიზებულია · '+data.length+' ჩანაწერი';
+ syncReview=null;
+}
+async function findSyncBase(local){
+ if(!local)return null;
+ let ack;
+ try{ack=JSON.parse(safeGet(SYNC_ACK));}catch{}
+ const saved=local.syncBase;
+ if(ack?.url===syncConnectionUrl&&ack.revision<=(local.revision||0)&&ack.revision>=(saved?.revision||0))
+  return {id:ack.id,sha:ack.sha};
+ if(saved)return {id:saved.id,sha:saved.sha};
+ const legacy=safeGet(GOOGLE_ACK);
+ if(!legacy)return null;
+ const row=legacy===local.backupId?local:(await store.history()).find(e=>e.backupId===legacy);
+ return row?{id:row.backupId,sha:row.sha256}:null;
+}
+function unchangedLocal(snapshot){return !saving&&store.current?.backupId===snapshot?.backupId;}
+function deferIncomingSync(force){
+ const dialogs=force?'.modal:not(#settingsModal)':'.modal';
+ if(!document.querySelector(dialogs+'[style*="display: flex"]'))return false;
+ syncStatus='ქლაუდში ცვლილებებია. დახურე ღია ფანჯარა სინქრონიზაციისთვის.';
+ return true;
+}
+
+async function savePulledState(state,head,reason){
+ saving=true;
+ const wasInert=document.body.inert;
+ document.body.inert=true;
+ try{
+  const saved=await store.commit(state,reason,{id:head.backupId,sha:head.sha256});
+  adopt(saved);
+  ready=true;
+  $('setupGate').hidden=true;
+  $('creditLimitInput').value=settings.creditLimit;
+  $('creditTargetInput').value=settings.creditTarget;
+  render();
+  void store.prune().catch(()=>{});
+  return store.current;
+ }finally{document.body.inert=wasInert;saving=false;}
+}
+async function legacyCloudBackup(info,local,force,initialOnly=false){
+ if(!local||!ready||(!legacyConnectionProven&&!initialOnly)){
+  syncStatus='ძველ ტელეფონზე აირჩიე „სხვა ტელეფონის დამატება“.';
+  return;
+ }
+ syncStatus=info.deviceSync===1?'სხვა ტელეფონის დასაკავშირებლად შექმენი კოდი.':'სინქრონიზაციისთვის Google-ის სკრიპტის განახლებაა საჭირო.';
+ const p=protectionState();
+ if(!force&&p.google&&(p.dropbox||info.protocol===2))return;
+ const ack=await cloudRequest({backup:local,...(initialOnly?{initialOnly:true}:{})});
+ if(![2,3].includes(ack.protocol)||ack.backupId!==local.backupId||ack.sha256!==local.sha256)
+  throw Error('ასლის ID ან საკონტროლო ჯამი არ ემთხვევა');
+ const destinations=ack.protocol===2?{google:{verified:true,sha256:local.sha256}}:ack.destinations;
+ // v3 from before device sync confirms Drive by the top-level checksum.
+ if(destinations?.google?.verified&&destinations.google.sha256==null)
+  destinations.google.sha256=ack.sha256;
+ ackCopies(local,local.sha256,destinations);
+ legacyConnectionProven=true;
+ backupFailures=0;
+ backupRetryAt=0;
+ if(!destinations.dropbox?.verified)backupRetryAt=Date.now()+60000;
+}
+
+async function syncCloud(force=false,afterEdit=false,manualSetup=false){
+ if(!store?.db||(!ready&&!initialSyncAllowed))return;
+ if(cloudBusy||saving){if(afterEdit)queueDeviceSync();return;}
+ if(!safeGet(CLOUD_KEY)||!safeGet(CLOUD_KEY+'_token'))return;
+ if(!navigator.onLine){syncStatus='ინტერნეტის დაბრუნებას ელოდება';updateBackupStatus();return;}
+ if(!force&&(!afterEdit&&Date.now()-syncLastCheck<25000||Date.now()<backupRetryAt))return;
+ cloudBusy=true;
+ syncLastCheck=Date.now();
+ updateBackupStatus();
+ try{
+  const local=store.current;
+  // Probe older deployments once per page so they can continue backup-only operation.
+  if(!syncCapability){
+   const response=await fetch(safeGet(CLOUD_KEY),{cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(15000)});
+   if(!response.ok)throw Error('კავშირი ვერ დადასტურდა');
+   const info=await response.json();
+   if(![2,3].includes(info.protocol))throw Error('საჭიროა სკრიპტის განახლება');
+   syncCapability=info;
+  }
+  if(syncCapability.deviceSync!==1){await legacyCloudBackup(syncCapability,local,force);return;}
+  const ancestor=await findSyncBase(local);
+  const knownId=local?.backupId, knownSha=local?.sha256;
+  const response=await cloudRequest({action:'sync-read',knownId,knownSha,baseId:ancestor?.id});
+  if(response.deviceSync!==1)throw Error('სინქრონიზაციის პასუხი ვერ დადასტურდა');
+  syncEnabled=response.enabled===true;
+  if(!syncEnabled){await legacyCloudBackup(syncCapability,local,force,manualSetup&&response.hasBackup===false&&!legacyConnectionProven);return;}
+  if(!unchangedLocal(local)){queueDeviceSync();return;}
+  if(!response.head)throw Error('ქლაუდში ასლი ვერ მოიძებნა');
+  const head=response.head;
+  if(head.backupId===knownId&&head.sha256===knownSha){
+   // Retry the third copy on request; routine reads do not create any files.
+   if(force&&!response.destinations?.dropbox?.verified)await sendSync(local,head);
+   else acknowledgeSync(local,head,response.destinations);
+   return;
+  }
+  if(response.backup?.backupId!==head.backupId||response.backup.sha256!==head.sha256)
+   throw Error('ქლაუდის ასლი ვერ დადასტურდა');
+  const remote=await F.unpack(response.backup);
+  backupRetryAt=0;
+  backupFailures=0;
+  if(!unchangedLocal(local)){queueDeviceSync();return;}
+  const fresh=!local||(local.reason==='initialize'&&!committed?.data.length&&!committed?.trash?.length);
+  const same=local&&FinanceSync.equal(committed,remote);
+  if(same){
+   if(force&&!response.destinations?.dropbox?.verified)await sendSync(response.backup,head,local);
+   else acknowledgeSync(local,head,response.destinations);
+   return;
+  }
+  // Preserve unsaved form input. The poll can apply changes after the form is closed.
+  if(deferIncomingSync(force))return;
+  if(fresh){
+   acknowledgeSync(await savePulledState(remote,head,'sync-import'),head,response.destinations);
+   return;
+  }
+  let baseBackup;
+  if(ancestor?.id===head.backupId)baseBackup=response.backup;
+  else if(ancestor?.id===knownId)baseBackup=local;
+  else baseBackup=response.base;
+  const base=baseBackup&&ancestor?.sha&&baseBackup.backupId===ancestor.id&&baseBackup.sha256===ancestor.sha?
+   await F.unpack(baseBackup):null;
+  if(!unchangedLocal(local)){queueDeviceSync();return;}
+  if(deferIncomingSync(force))return;
+  if(!base){
+   syncReview={kind:'restore',local,head,remote,destinations:response.destinations};
+   syncStatus='ქლაუდის ასლი მზადაა სანახავად. ამ ტელეფონის ჩანაწერები შენარჩუნებულია.';
+   return;
+  }
+  if(FinanceSync.equal(base,remote)){await sendSync(local,head);return;}
+  if(FinanceSync.equal(base,committed)){
+   acknowledgeSync(await savePulledState(remote,head,'sync-pull'),head,response.destinations);
+   return;
+  }
+  const merged=FinanceSync.merge(base,committed,remote);
+  if(merged.conflicts.length){
+   syncReview={kind:'merge',local,head,remote,base,conflicts:merged.conflicts,destinations:response.destinations};
+   syncStatus='ზოგი ჩანაწერი ან პარამეტრი ორივე ტელეფონზე შეიცვალა. გადაამოწმე განსხვავებები.';
+   return;
+  }
+  const next=await savePulledState(merged.state,head,'sync-merge');
+  if(FinanceSync.equal(merged.state,remote))acknowledgeSync(next,head,response.destinations);
+  else await sendSync(next,head);
+ }catch(e){
+  syncStatus=errorMessage(e);
+  cloudMessage=syncStatus;
+  backupRetryAt=Date.now()+Math.min(15*60000,30000*2**backupFailures++);
+ }finally{
+  cloudBusy=false;
+  updateBackupStatus();
+ }
+}
+let syncCapability=null,initialSyncAllowed=false;
+
+async function sendSync(backup,head,local=backup){
+ syncStatus='ცვლილებები იგზავნება…';
+ const ack=await cloudRequest({action:'sync-write',expectedId:head.backupId,expectedSha:head.sha256,backup});
+ if(ack.deviceSync!==1)throw Error('სინქრონიზაციის პასუხი ვერ დადასტურდა');
+ if(ack.retry){syncStatus='სხვა ტელეფონზე ჩაიწერა ცვლილება. ვამოწმებთ თავიდან…';queueDeviceSync();return;}
+ if(ack.backupId!==backup.backupId||ack.sha256!==backup.sha256)throw Error('სერვერის ასლი არ ემთხვევა');
+ backupFailures=0;
+ backupRetryAt=0;
+ acknowledgeSync(local,ack,ack.destinations);
+ if(!unchangedLocal(local)){syncStatus='ახალი ცვლილება გადასაგზავნია';queueDeviceSync();}
+}
+
+function updateDeviceSyncControls(){
+ const note=$('deviceSyncStatus');
+ if(!note)return;
+ const configured=!!safeGet(CLOUD_KEY+'_token');
+ note.textContent=cloudBusy?'მოწმდება…':syncStatus||(configured?
+  'აქ შეგიძლია მეორე ტელეფონის დამატება.':'ძველ ტელეფონზე შექმენი კოდი და აქ შეიყვანე.');
+ $('syncNowButton').disabled=cloudBusy||!configured;
+ $('invitePhoneButton').hidden=!ready||!configured||safeGet(CLOUD_KEY+'_token').startsWith('device-');
+ $('invitePhoneButton').disabled=cloudBusy||syncPhysicalBusy;
+ $('joinPhoneButton').hidden=configured&&ready&&syncEnabled;
+ $('joinPhoneButton').disabled=syncPhysicalBusy||cloudBusy;
+ $('revokePhonesButton').hidden=!configured||safeGet(CLOUD_KEY+'_token').startsWith('device-');
+ $('syncReviewButton').hidden=!syncReview;
+ $('syncReviewButton').disabled=cloudBusy||saving;
+}
+
+async function openSyncInvite(){
+ if(syncPhysicalBusy||cloudBusy)return;
+ const token=safeGet(CLOUD_KEY+'_token'),url=safeGet(CLOUD_KEY);
+ if(!ready||!URL_PATTERN.test(url)||!token||token.startsWith('device-'))return;
+ syncPhysicalBusy=true;
+ syncDraftInvite=null;
+ try{
+  updateDeviceSyncControls();
+  // The server checks the exact snapshot again under its lock before issuing a code.
+  await syncCloud(true);
+  if(!store.current||!protectionState().google)throw Error(syncStatus||'ჯერ გადაამოწმე Google Drive-ის ასლი');
+  const current=store.current;
+  if(syncCapability?.deviceSync!==1)throw Error('სინქრონიზაციისთვის Google-ის სკრიპტის განახლებაა საჭირო.');
+  let head;
+  try{head=JSON.parse(safeGet(SYNC_ACK));}catch{}
+  const expectedId=syncEnabled&&head?.revision===current.revision?head.id:current.backupId;
+  const expectedSha=syncEnabled&&head?.revision===current.revision?head.sha:current.sha256;
+  const invite=await cloudRequest({action:'sync-pair-create',expectedId,expectedSha});
+  if(invite.deviceSync!==1||!/^[a-f0-9]{32}$/.test(invite.code))throw Error('კოდი ვერ დადასტურდა');
+  syncDraftInvite='FINANCE1:'+syncEndpointId(url)+':'+invite.code;
+  let code=syncDraftInvite;
+  setTimeout(()=>{if(syncDraftInvite===code){syncDraftInvite=null;if($('inviteCode'))$('inviteCode').value='';}},600000);
+  tool('სხვა ტელეფონის დამატება',`
+   <p>კოდი 10 წუთით მოქმედებს და ერთხელ გამოიყენება. გააზიარე მხოლოდ შენს ახალ ტელეფონზე.</p>
+   <div class="form"><label>დაკავშირების კოდი<textarea id="inviteCode" rows="3" readonly></textarea></label></div>
+   <div class="inlineButtons"><button class="pill" onclick="shareSyncInvite()">კოდის გაზიარება</button>
+   <button class="pill" onclick="copySyncInvite()">კოპირება</button></div>
+   <p class="hint">ახალ ტელეფონზე Finance-ში დააჭირე „ძველი ტელეფონის დაკავშირება“ და ჩასვი კოდი.</p>`);
+  $('inviteCode').value=code;
+  syncStatus='სინქრონიზაცია ჩართულია. დააკავშირე ახალი ტელეფონი კოდით.';
+  queueDeviceSync(200);
+ }catch(e){
+  tool('სხვა ტელეფონის დამატება','<p role="alert">'+esc(errorMessage(e))+'</p>');
+ }finally{
+  syncPhysicalBusy=false;
+  updateBackupStatus();
+ }
+}
+async function shareSyncInvite(){
+ if(!syncDraftInvite)return toast('კოდის ვადა ამოიწურა');
+ try{
+  if(!navigator.share){await copySyncInvite();return;}
+  await navigator.share({text:syncDraftInvite});
+ }catch(e){if(e.name!=='AbortError')await copySyncInvite();}
+}
+async function copySyncInvite(){
+ if(!syncDraftInvite)return toast('კოდის ვადა ამოიწურა');
+ try{await navigator.clipboard.writeText(syncDraftInvite);toast('კოდი დაკოპირდა');}
+ catch{$('inviteCode').select();}
+}
+function openSyncJoin(){
+ if(syncPhysicalBusy)return;
+ tool('ძველი ტელეფონის დაკავშირება',`
+  <p>ძველ ტელეფონზე გახსენი პარამეტრები და აირჩიე „სხვა ტელეფონის დამატება“. ჩასვი იქ შექმნილი კოდი.</p>
+  <div class="form"><label>დაკავშირების კოდი<textarea id="joinCode" rows="3"
+      autocapitalize="off" autocomplete="off" spellcheck="false"></textarea></label>
+    <button id="joinSyncAction" class="save" onclick="joinDeviceSync()">დაკავშირება და მონაცემების მიღება</button>
+  </div><p id="joinSyncStatus" role="status" aria-live="polite"></p>`);
+}
+async function joinDeviceSync(){
+ if(syncPhysicalBusy||cloudBusy||saving)return;
+ const note=$('joinSyncStatus'),button=$('joinSyncAction');
+ const match=/^FINANCE1:([A-Za-z0-9_-]{10,200}):([a-f0-9]{32})$/.exec($('joinCode').value.trim());
+ if(!match){note.textContent='ჩასვი სრული კოდი ძველი ტელეფონიდან.';return;}
+ if(!store?.db||(!ready&&!initialSyncAllowed)){note.textContent='ამ ტელეფონის საცავს ჯერ შემოწმება სჭირდება.';return;}
+ const url='https://script.google.com/macros/s/'+match[1]+'/exec';
+ syncPhysicalBusy=true;
+ button.disabled=true;
+ note.textContent='კავშირი მოწმდება…';
+ try{
+  const result=await cloudRequest({action:'sync-pair-claim',code:match[2]},{url,token:''});
+  if(result.deviceSync!==1||!/^device-[a-f0-9]{64}$/.test(result.deviceToken))
+   throw Error('დაკავშირება ვერ დადასტურდა');
+  clearSyncAcknowledgements();
+  localStorage.setItem(CLOUD_KEY,url);
+  localStorage.setItem(CLOUD_KEY+'_token',result.deviceToken);
+  syncConnectionUrl=url;
+  syncCapability={protocol:3,deviceSync:1};
+  backupRetryAt=0;
+  if($('joinCode'))$('joinCode').value='';
+  closeModal('toolsModal');
+  await syncCloud(true);
+  if(syncReview){reviewDeviceSync();return;}
+  if(ready&&protectionState().google){
+   closeModal('settingsModal');
+   toast(syncStatus);
+  }else {
+   openSettings();
+   $('deviceSyncStatus').scrollIntoView?.({block:'center'});
+  }
+ }catch(e){note.textContent=errorMessage(e);}
+ finally{syncPhysicalBusy=false;button.disabled=false;updateBackupStatus();}
+}
+function syncConflictLabel(item){
+ const row=item.local?.active||item.cloud?.active||item.local?.deleted?.entry||item.cloud?.deleted?.entry;
+ if(item.group==='entry')return row?.desc||row?.date||'ჩანაწერი';
+ if(item.group==='reminder')return item.local?.name||item.cloud?.name||'რემაინდერი';
+ if(item.group==='paid')return 'გადახდის სტატუსი · '+item.key.slice(0,7);
+ if(item.group==='base')return 'საწყისი ბალანსები';
+ return ({creditLimit:'საკრედიტო ლიმიტი',creditTarget:'საკრედიტო მიზანი',budgets:'ბიუჯეტი',
+  notifications:'შეტყობინებები',reminderTrackingStart:'რემაინდერების საწყისი თვე'})[item.key]||'პარამეტრი';
+}
+function syncConflictValue(item,value){
+ if(value===undefined)return 'ამოღებულია';
+ if(item.group==='entry'){
+  const row=value.active;
+  if(!row)return 'წაშლილებშია';
+  return [row.date,row.desc,money(row.amount,row.type.startsWith('georgia_')?'GEL':'USD')].filter(Boolean).join(' · ');
+ }
+ if(item.group==='reminder')return value.name+' · '+value.day+' რიცხვი'+(value.amount?(' · '+money(value.amount,value.currency)):'');
+ if(item.group==='paid'){
+  const state=value===item.local?committed:syncReview.remote;
+  const row=state.data.find(e=>e.id===value?.entryId);
+  return row?'გადახდილია · '+money(row.amount,row.type.startsWith('georgia_')?'GEL':'USD')+' · '+row.date:'გადახდილად მონიშნულია';
+ }
+ if(item.group==='base')return value.as_of+' · '+money(value.debit)+' / '+money(value.credit)+' / '+money(value.georgia,'GEL');
+ return typeof value==='object'?JSON.stringify(value):String(value);
+}
+function reviewDeviceSync(){
+ const review=syncReview;
+ if(!review)return;
+ if(review.kind==='restore'){
+  tool('ქლაუდის ასლის ნახვა',`<p>ქლაუდშია <b>${review.remote.data.length}</b> ჩანაწერი. ამ ტელეფონშია <b>${committed.data.length}</b>.</p>
+   <p>ქლაუდის ისტორიის გახსნისას ამ ტელეფონის წინა ვერსია ისტორიაში დარჩება.</p>
+   <div class="actions"><button class="save" onclick="applySyncReview()">ქლაუდის ისტორიის გახსნა</button></div>`);
+  return;
+ }
+ tool('ორივე ტელეფონზე შეცვლილია',`
+  <p>აირჩიე რომელი ვარიანტი გამოიყენო თითოეული განსხვავებისთვის. დანარჩენი ცვლილებები გაერთიანდება.</p>
+  <div class="form">${review.conflicts.map((item,index)=>`
+   <label>${esc(syncConflictLabel(item))}<select id="syncChoice${index}">
+    <option value="">აირჩიე</option>
+    <option value="local">ამ ტელეფონში · ${esc(syncConflictValue(item,item.local))}</option>
+    <option value="cloud">ქლაუდში · ${esc(syncConflictValue(item,item.cloud))}</option>
+   </select></label>`).join('')}</div>
+  <p id="syncReviewStatus" role="status"></p>
+  <div class="actions"><button class="save" onclick="applySyncReview()">არჩევანის შენახვა</button></div>`);
+}
+async function applySyncReview(){
+ const review=syncReview;
+ if(!review||cloudBusy||saving)return;
+ if(!unchangedLocal(review.local)){
+  closeModal('toolsModal');
+  await syncCloud(true);
+  if(syncReview&&unchangedLocal(syncReview.local))reviewDeviceSync();
+  return;
+ }
+ const choices=Object.create(null);
+ for(const [i,item] of (review.conflicts||[]).entries()){
+  const value=$('syncChoice'+i).value;
+  if(!value){$('syncReviewStatus').textContent='აირჩიე ვარიანტი თითოეულ განსხვავებაზე.';return;}
+  choices[item.id]=value;
+ }
+ if(review.kind==='restore'&&!confirm('გაიხსნას ქლაუდის ისტორია? ამ ტელეფონის ისტორია წინა ვერსიად შეინახება.'))return;
+ try{
+  const state=review.kind==='restore'?review.remote:FinanceSync.merge(review.base,committed,review.remote,choices).state;
+  const local=await savePulledState(state,review.head,'sync-resolution');
+  if(FinanceSync.equal(state,review.remote))acknowledgeSync(local,review.head,review.destinations);
+  syncReview=null;
+  closeModal('toolsModal');
+  await syncCloud(true);
+ }catch(e){fail(e);}
+}
+async function revokePairedPhones(){
+ if(cloudBusy||!confirm('გაითიშოს კოდით დაკავშირებული ტელეფონები? თითოეულზე შენახული ჩანაწერები დარჩება.'))return;
+ try{await cloudRequest({action:'sync-revoke-all'});toast('კოდით დაკავშირებული ტელეფონები გაითიშა');}
+ catch(e){fail(e);}
+}
