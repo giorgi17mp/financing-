@@ -69,4 +69,3 @@ async function connectDropbox(){
  finally{dropboxConnecting=false;updateCloudControls();}
 }
 window.addEventListener('pageshow',()=>{if(new URLSearchParams(location.search).has('backups')){openSettings();void retryBackups();}});
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')void syncCloud();});

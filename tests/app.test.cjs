@@ -49,6 +49,74 @@ test('cloud save locks credentials while verifying and safely creates a first ba
 });
 test('Dropbox setup rejects untrusted redirects and leaves the ledger untouched',async()=>{const {w}=await boot([sample()]);w.AbortSignal=AbortSignal;const before=w.localStorage.getItem('finance_v7_mirror');w.localStorage.setItem('finance_final_cloud_v6','https://script.google.com/macros/s/TEST/exec');w.localStorage.setItem('finance_final_cloud_v6_token','test-not-a-secret');w.fetch=async()=>({ok:true,json:async()=>({ok:true,authorizeUrl:'https://attacker.test/'})});await w.connectDropbox();assert.match(w.lastAlert,/უსაფრთხო მისამართი/);assert.equal(w.localStorage.getItem('finance_v7_mirror'),before);assert.equal(w.document.getElementById('connectDropboxButton').disabled,false);});
 
+
+test('foreground checks receive new entries without a manual sync and defer dirty forms until close',async()=>{
+ const backend=require('./mock-backend.cjs')();
+ const url='https://script.google.com/macros/s/TESTDEPLOYMENTTEST/exec';
+ const cloudKey='finance_final_cloud_v6';
+ const ownerToken='T'.repeat(32);
+ const ledger=w=>JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);
+ const hasCloudEntry=id=>JSON.parse(backend.post({action:'sync-read'}).backup.payload).data.some(e=>e.id===id);
+ const eventually=async(predicate,message)=>{
+  for(let i=0;i<150;i++){
+   if(predicate())return;
+   await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.fail(message);
+ };
+ const mockFetch=(url,opts)=>({ok:true,json:async()=>opts?.method==='POST'?
+  backend.post(JSON.parse(opts.body)):{protocol:3,deviceSync:1}});
+
+ const {w:old}=await boot([sample()]);
+ const first=JSON.parse(old.localStorage.getItem('finance_v7_mirror'));
+ backend.post({backup:first});
+ const invite=backend.post({action:'sync-pair-create',expectedId:first.backupId,expectedSha:first.sha256});
+ old.AbortSignal=AbortSignal;
+ old.fetch=mockFetch;
+ old.localStorage.setItem(cloudKey,url);
+ old.localStorage.setItem(cloudKey+'_token',ownerToken);
+ old.localStorage.setItem('finance_v7_cloud_ack',first.backupId);
+
+ let visible=false,poll;
+ const {w:phone}=await boot(undefined,w=>{
+  w.AbortSignal=AbortSignal;
+  w.fetch=mockFetch;
+  Object.defineProperty(w.document,'visibilityState',{get:()=>visible?'visible':'hidden'});
+  const setInterval=w.setInterval.bind(w);
+  w.setInterval=(fn,ms,...args)=>{
+   if(ms===12000){poll=fn;return 0;}
+   return setInterval(fn,ms,...args);
+  };
+ });
+ phone.openSyncJoin();
+ phone.document.getElementById('joinCode').value='FINANCE1:TESTDEPLOYMENTTEST:'+invite.code;
+ await phone.joinDeviceSync();
+ assert.deepEqual(ledger(phone),ledger(old));
+
+ old.openSettings();
+ await old.mutate('entry',s=>s.data.push({...sample(),id:'auto-sent'}));
+ await eventually(()=>hasCloudEntry('auto-sent'),'committed change did not reach Drive automatically');
+
+ phone.openSettings();
+ visible=true;
+ phone.document.dispatchEvent(new phone.Event('visibilitychange'));
+ await eventually(()=>ledger(phone).data.some(e=>e.id==='auto-sent'),'returning to the app did not pull while idle Settings is open');
+
+ const limit=phone.document.getElementById('creditLimitInput');
+ limit.value='4510';
+ await old.mutate('entry',s=>s.data.push({...sample(),id:'deferred-pull'}));
+ await eventually(()=>hasCloudEntry('deferred-pull'),'second edit did not sync automatically');
+ const realNow=Date.now();
+ phone.Date.now=()=>realNow+12000;
+ poll();
+ await eventually(()=>phone.document.getElementById('deviceSyncStatus').textContent.includes('დაასრულე ფორმის'),'visible polling did not check for changes');
+ assert.equal(limit.value,'4510');
+ assert.equal(ledger(phone).data.length,2);
+
+ phone.closeModal('settingsModal');
+ await eventually(()=>ledger(phone).data.length===3,'closing the dirty form did not resume syncing');
+ assert.equal(ledger(phone).settings.creditLimit,4300);
+});
 test('new phone restores the cloud ledger then both devices sync offline edits and detect collisions',async()=>{
  const backend=require('./mock-backend.cjs')();
  const url='https://script.google.com/macros/s/TESTDEPLOYMENTTEST/exec';

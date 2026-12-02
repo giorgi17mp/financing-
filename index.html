@@ -161,7 +161,7 @@ function showCategoryEntries(te,ce){const t=decodeURIComponent(te),c=decodeURICo
 function openPay(){document.getElementById('payModal').style.display='flex';const b=currentBalances().credit;document.getElementById('payBalance').textContent=money(b);document.getElementById('payAmount').value=b>0?b:'';document.getElementById('payDate').value=todayStr();document.getElementById('payLimitHint').textContent='ლიმიტი '+money(settings.creditLimit)+' • მიზანი '+settings.creditTarget+'%'}
 function openSearch(){document.getElementById('searchModal').style.display='flex';document.getElementById('globalSearch').focus();renderGlobalSearch()}
 function openSettings(){document.getElementById('settingsModal').style.display='flex';document.getElementById('creditLimitInput').value=settings.creditLimit;document.getElementById('creditTargetInput').value=settings.creditTarget;document.getElementById('cloudUrl').value=safeGet(CLOUD_KEY);document.getElementById('cloudToken').value=safeGet(CLOUD_KEY+'_token');updateBackupStatus()}
-function closeModal(id){document.getElementById(id).style.display='none'}
+function closeModal(id){document.getElementById(id).style.display='none';resumeDeferredSync()}
 </script>
 <script src="hash-support.js"></script><script src="storage.js"></script><script src="reminder-core.js"></script><script src="app.js"></script><script src="fcm-client.js"></script><script src="sync-core.js"></script><script src="device-sync.js"></script><script src="experience.js"></script>
 </body></html>

@@ -3,7 +3,9 @@
 const SYNC_ACK='finance_device_sync_ack', URL_PATTERN=/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
 const GOOGLE_ACK='finance_v7_cloud_ack', DROPBOX_ACK='finance_v8_dropbox_ack', DROPBOX_ERROR='finance_v8_dropbox_error';
 let syncConnectionUrl=safeGet(CLOUD_KEY), syncStatus='', syncEnabled=false, syncReview=null;
+const SYNC_POLL_MS=12000;
 let syncTimer, syncLastCheck=0, syncDraftInvite=null, syncPhysicalBusy=false;
+let syncDeferred=false, lastForegroundCheck=0;
 let legacyConnectionProven=!!(syncConnectionUrl&&safeGet(GOOGLE_ACK));
 const syncEndpointId=url=>url.split('/')[5];
 
@@ -13,6 +15,7 @@ function clearSyncAcknowledgements(){
  syncEnabled=false;
  syncCapability=null;
  syncReview=null;
+ syncDeferred=false;
  syncLastCheck=0;
 }
 async function cloudRequest(body,connection={}){
@@ -28,10 +31,28 @@ async function cloudRequest(body,connection={}){
  if(!out.ok)throw Error(out.error==='unauthorized'?'კავშირი აღარ მოქმედებს. ხელახლა დააკავშირე ტელეფონი.':out.error||'სერვერმა ოპერაცია ვერ დაადასტურა');
  return out;
 }
-function queueDeviceSync(delay=1200){
+function queueDeviceSync(delay=100){
  clearTimeout(syncTimer);
  syncTimer=setTimeout(()=>void syncCloud(false,true),delay);
 }
+function checkSyncOnReturn(){
+ if(document.visibilityState!=='visible'||Date.now()-lastForegroundCheck<750)return;
+ lastForegroundCheck=Date.now();
+ queueDeviceSync(0);
+}
+window.addEventListener('focus',checkSyncOnReturn);
+window.addEventListener('pageshow',event=>{if(event.persisted)checkSyncOnReturn();});
+document.addEventListener('visibilitychange',checkSyncOnReturn);
+window.addEventListener('online',()=>{
+ backupRetryAt=0;
+ backupFailures=0;
+ if(document.visibilityState==='visible')queueDeviceSync(0);
+});
+setInterval(()=>{
+ if(document.visibilityState!=='visible')return;
+ // Keep older backup-only connections on their previous polling cadence.
+ if(syncEnabled||Date.now()-syncLastCheck>=60000)void syncCloud();
+},SYNC_POLL_MS);
 function ackCopies(local,sha,destinations){
  if(destinations?.google?.verified!==true||destinations.google.sha256!==sha)
   throw Error('Google Drive ასლი ვერ დადასტურდა');
@@ -50,6 +71,9 @@ function acknowledgeSync(local,head,destinations){
  localStorage.setItem(SYNC_ACK,JSON.stringify({url:syncConnectionUrl,id:head.backupId,sha:head.sha256,revision:local.revision}));
  ackCopies(local,head.sha256,destinations);
  syncStatus='სინქრონიზებულია · '+data.length+' ჩანაწერი';
+ backupRetryAt=0;
+ backupFailures=0;
+ syncDeferred=false;
  syncReview=null;
 }
 async function findSyncBase(local){
@@ -66,11 +90,23 @@ async function findSyncBase(local){
  return row?{id:row.backupId,sha:row.sha256}:null;
 }
 function unchangedLocal(snapshot){return !saving&&store.current?.backupId===snapshot?.backupId;}
-function deferIncomingSync(force){
- const dialogs=force?'.modal:not(#settingsModal)':'.modal';
- if(!document.querySelector(dialogs+'[style*="display: flex"]'))return false;
- syncStatus='ქლაუდში ცვლილებებია. დახურე ღია ფანჯარა სინქრონიზაციისთვის.';
- return true;
+function hasOpenSyncEditor(){
+ const shown=Array.from(document.querySelectorAll('.modal')).filter(modal=>modal.style.display==='flex');
+ return shown.some(modal=>{
+  if(modal.id==='settingsModal'){
+   return $('creditLimitInput').value!==String(settings.creditLimit)||
+    $('creditTargetInput').value!==String(settings.creditTarget);
+  }
+  return modal.id!=='reminderManagerModal';
+ });
+}
+function deferIncomingSync(){
+ syncDeferred=hasOpenSyncEditor();
+ if(syncDeferred)syncStatus='ქლაუდში ახალი ცვლილებებია. დაასრულე ფორმის შევსება და აპი მათ ავტომატურად ჩამოტვირთავს.';
+ return syncDeferred;
+}
+function resumeDeferredSync(){
+ if(syncDeferred&&!hasOpenSyncEditor())queueDeviceSync(0);
 }
 
 async function savePulledState(state,head,reason){
@@ -111,12 +147,12 @@ async function legacyCloudBackup(info,local,force,initialOnly=false){
  if(!destinations.dropbox?.verified)backupRetryAt=Date.now()+60000;
 }
 
-async function syncCloud(force=false,afterEdit=false,manualSetup=false){
+async function syncCloud(force=false,urgent=false,manualSetup=false){
  if(!store?.db||(!ready&&!initialSyncAllowed))return;
- if(cloudBusy||saving){if(afterEdit)queueDeviceSync();return;}
+ if(cloudBusy||saving){if(urgent)queueDeviceSync(750);return;}
  if(!safeGet(CLOUD_KEY)||!safeGet(CLOUD_KEY+'_token'))return;
  if(!navigator.onLine){syncStatus='ინტერნეტის დაბრუნებას ელოდება';updateBackupStatus();return;}
- if(!force&&(!afterEdit&&Date.now()-syncLastCheck<25000||Date.now()<backupRetryAt))return;
+ if(!force&&(Date.now()<backupRetryAt||(!urgent&&Date.now()-syncLastCheck<1000)))return;
  cloudBusy=true;
  syncLastCheck=Date.now();
  updateBackupStatus();
@@ -159,9 +195,8 @@ async function syncCloud(force=false,afterEdit=false,manualSetup=false){
    else acknowledgeSync(local,head,response.destinations);
    return;
   }
-  // Preserve unsaved form input. The poll can apply changes after the form is closed.
-  if(deferIncomingSync(force))return;
   if(fresh){
+   if(deferIncomingSync())return;
    acknowledgeSync(await savePulledState(remote,head,'sync-import'),head,response.destinations);
    return;
   }
@@ -172,13 +207,14 @@ async function syncCloud(force=false,afterEdit=false,manualSetup=false){
   const base=baseBackup&&ancestor?.sha&&baseBackup.backupId===ancestor.id&&baseBackup.sha256===ancestor.sha?
    await F.unpack(baseBackup):null;
   if(!unchangedLocal(local)){queueDeviceSync();return;}
-  if(deferIncomingSync(force))return;
   if(!base){
    syncReview={kind:'restore',local,head,remote,destinations:response.destinations};
    syncStatus='ქლაუდის ასლი მზადაა სანახავად. ამ ტელეფონის ჩანაწერები შენარჩუნებულია.';
    return;
   }
+  // Uploading a committed edit does not touch the currently open form.
   if(FinanceSync.equal(base,remote)){await sendSync(local,head);return;}
+  if(deferIncomingSync())return;
   if(FinanceSync.equal(base,committed)){
    acknowledgeSync(await savePulledState(remote,head,'sync-pull'),head,response.destinations);
    return;
@@ -195,7 +231,7 @@ async function syncCloud(force=false,afterEdit=false,manualSetup=false){
  }catch(e){
   syncStatus=errorMessage(e);
   cloudMessage=syncStatus;
-  backupRetryAt=Date.now()+Math.min(15*60000,30000*2**backupFailures++);
+  backupRetryAt=Date.now()+Math.min(120000,15000*2**backupFailures++);
  }finally{
   cloudBusy=false;
   updateBackupStatus();
