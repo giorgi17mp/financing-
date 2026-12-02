@@ -3,8 +3,8 @@
 const SYNC_ACK='finance_device_sync_ack', URL_PATTERN=/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
 const GOOGLE_ACK='finance_v7_cloud_ack', DROPBOX_ACK='finance_v8_dropbox_ack', DROPBOX_ERROR='finance_v8_dropbox_error';
 let syncConnectionUrl=safeGet(CLOUD_KEY), syncStatus='', syncEnabled=false, syncReview=null;
-const SYNC_POLL_MS=12000;
-let syncTimer, syncLastCheck=0, syncDraftInvite=null, syncPhysicalBusy=false;
+const SYNC_POLL_MS=8000, SYNC_RETRY_MIN_MS=4000, SYNC_RETRY_MAX_MS=24000;
+let syncTimer, syncTimerAt=0, syncLastCheck=0, syncDraftInvite=null, syncPhysicalBusy=false;
 let syncDeferred=false, lastForegroundCheck=0;
 let legacyConnectionProven=!!(syncConnectionUrl&&safeGet(GOOGLE_ACK));
 const syncEndpointId=url=>url.split('/')[5];
@@ -31,9 +31,15 @@ async function cloudRequest(body,connection={}){
  if(!out.ok)throw Error(out.error==='unauthorized'?'კავშირი აღარ მოქმედებს. ხელახლა დააკავშირე ტელეფონი.':out.error||'სერვერმა ოპერაცია ვერ დაადასტურა');
  return out;
 }
-function queueDeviceSync(delay=100){
+function queueDeviceSync(delay=0){
+ const due=Date.now()+delay;
+ if(syncTimer!==undefined&&syncTimerAt<=due)return;
  clearTimeout(syncTimer);
- syncTimer=setTimeout(()=>void syncCloud(false,true),delay);
+ syncTimerAt=due;
+ syncTimer=setTimeout(()=>{
+  syncTimer=undefined;
+  void syncCloud(false,true);
+ },delay);
 }
 function checkSyncOnReturn(){
  if(document.visibilityState!=='visible'||Date.now()-lastForegroundCheck<750)return;
@@ -43,6 +49,7 @@ function checkSyncOnReturn(){
 window.addEventListener('focus',checkSyncOnReturn);
 window.addEventListener('pageshow',event=>{if(event.persisted)checkSyncOnReturn();});
 document.addEventListener('visibilitychange',checkSyncOnReturn);
+document.addEventListener('resume',checkSyncOnReturn);
 window.addEventListener('online',()=>{
  backupRetryAt=0;
  backupFailures=0;
@@ -50,8 +57,8 @@ window.addEventListener('online',()=>{
 });
 setInterval(()=>{
  if(document.visibilityState!=='visible')return;
- // Keep older backup-only connections on their previous polling cadence.
- if(syncEnabled||Date.now()-syncLastCheck>=60000)void syncCloud();
+ // A supported server must recover promptly even if its first check failed.
+ if(syncEnabled||syncCapability?.deviceSync===1||Date.now()-syncLastCheck>=60000)void syncCloud();
 },SYNC_POLL_MS);
 function ackCopies(local,sha,destinations){
  if(destinations?.google?.verified!==true||destinations.google.sha256!==sha)
@@ -76,12 +83,16 @@ function acknowledgeSync(local,head,destinations){
  syncDeferred=false;
  syncReview=null;
 }
-async function findSyncBase(local){
+function readSyncAck(){
+ try{
+  const ack=JSON.parse(safeGet(SYNC_ACK));
+  return ack?.url===syncConnectionUrl?ack:null;
+ }catch{return null;}
+}
+async function findSyncBase(local,ack){
  if(!local)return null;
- let ack;
- try{ack=JSON.parse(safeGet(SYNC_ACK));}catch{}
  const saved=local.syncBase;
- if(ack?.url===syncConnectionUrl&&ack.revision<=(local.revision||0)&&ack.revision>=(saved?.revision||0))
+ if(ack&&ack.revision<=local.revision&&ack.revision>=(saved?.revision||0))
   return {id:ack.id,sha:ack.sha};
  if(saved)return {id:saved.id,sha:saved.sha};
  const legacy=safeGet(GOOGLE_ACK);
@@ -152,7 +163,11 @@ async function syncCloud(force=false,urgent=false,manualSetup=false){
  if(cloudBusy||saving){if(urgent)queueDeviceSync(750);return;}
  if(!safeGet(CLOUD_KEY)||!safeGet(CLOUD_KEY+'_token'))return;
  if(!navigator.onLine){syncStatus='ინტერნეტის დაბრუნებას ელოდება';updateBackupStatus();return;}
- if(!force&&(Date.now()<backupRetryAt||(!urgent&&Date.now()-syncLastCheck<1000)))return;
+ if(!force&&Date.now()<backupRetryAt){
+  if(urgent&&document.visibilityState==='visible')queueDeviceSync(backupRetryAt-Date.now());
+  return;
+ }
+ if(!force&&!urgent&&Date.now()-syncLastCheck<1000)return;
  cloudBusy=true;
  syncLastCheck=Date.now();
  updateBackupStatus();
@@ -167,8 +182,13 @@ async function syncCloud(force=false,urgent=false,manualSetup=false){
    syncCapability=info;
   }
   if(syncCapability.deviceSync!==1){await legacyCloudBackup(syncCapability,local,force);return;}
-  const ancestor=await findSyncBase(local);
-  const knownId=local?.backupId, knownSha=local?.sha256;
+  const ack=readSyncAck();
+  const ancestor=await findSyncBase(local,ack);
+  // A pulled snapshot gets a local ID. Check the shared ID when the payload
+  // is already verified against it, so an idle phone need not download it again.
+  const hasSharedCopy=!force&&local&&ack?.revision===local.revision&&
+   ack.sha===local.sha256&&safeGet(GOOGLE_ACK)===local.backupId;
+  const knownId=hasSharedCopy?ack.id:local?.backupId, knownSha=local?.sha256;
   const response=await cloudRequest({action:'sync-read',knownId,knownSha,baseId:ancestor?.id});
   if(response.deviceSync!==1)throw Error('სინქრონიზაციის პასუხი ვერ დადასტურდა');
   syncEnabled=response.enabled===true;
@@ -204,8 +224,9 @@ async function syncCloud(force=false,urgent=false,manualSetup=false){
   if(ancestor?.id===head.backupId)baseBackup=response.backup;
   else if(ancestor?.id===knownId)baseBackup=local;
   else baseBackup=response.base;
-  const base=baseBackup&&ancestor?.sha&&baseBackup.backupId===ancestor.id&&baseBackup.sha256===ancestor.sha?
-   await F.unpack(baseBackup):null;
+  const verifiedBase=baseBackup&&ancestor?.sha&&baseBackup.sha256===ancestor.sha&&
+   (baseBackup.backupId===ancestor.id||(hasSharedCopy&&baseBackup===local&&ancestor.id===knownId));
+  const base=verifiedBase?await F.unpack(baseBackup):null;
   if(!unchangedLocal(local)){queueDeviceSync();return;}
   if(!base){
    syncReview={kind:'restore',local,head,remote,destinations:response.destinations};
@@ -231,7 +252,9 @@ async function syncCloud(force=false,urgent=false,manualSetup=false){
  }catch(e){
   syncStatus=errorMessage(e);
   cloudMessage=syncStatus;
-  backupRetryAt=Date.now()+Math.min(120000,15000*2**backupFailures++);
+  const retryDelay=Math.min(SYNC_RETRY_MAX_MS,SYNC_RETRY_MIN_MS*2**backupFailures++);
+  backupRetryAt=Date.now()+retryDelay;
+  if(document.visibilityState==='visible'&&navigator.onLine)queueDeviceSync(retryDelay);
  }finally{
   cloudBusy=false;
   updateBackupStatus();

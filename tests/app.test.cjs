@@ -64,8 +64,20 @@ test('foreground checks receive new entries without a manual sync and defer dirt
   }
   assert.fail(message);
  };
+ let lastPhoneRead;
  const mockFetch=(url,opts)=>({ok:true,json:async()=>opts?.method==='POST'?
   backend.post(JSON.parse(opts.body)):{protocol:3,deviceSync:1}});
+ let failNextPhoneRead=false,retryCallback;
+ const phoneFetch=(url,opts)=>{
+  const body=opts?.body?JSON.parse(opts.body):null;
+  if(body?.action==='sync-read'){
+   if(failNextPhoneRead){failNextPhoneRead=false;throw new TypeError('temporary connection error');}
+   const response=backend.post(body);
+   lastPhoneRead={body,response};
+   return {ok:true,json:async()=>response};
+  }
+  return mockFetch(url,opts);
+ };
 
  const {w:old}=await boot([sample()]);
  const first=JSON.parse(old.localStorage.getItem('finance_v7_mirror'));
@@ -80,11 +92,16 @@ test('foreground checks receive new entries without a manual sync and defer dirt
  let visible=false,poll;
  const {w:phone}=await boot(undefined,w=>{
   w.AbortSignal=AbortSignal;
-  w.fetch=mockFetch;
+  w.fetch=phoneFetch;
   Object.defineProperty(w.document,'visibilityState',{get:()=>visible?'visible':'hidden'});
+  const setTimeout=w.setTimeout.bind(w);
+  w.setTimeout=(fn,ms,...args)=>{
+   if(ms===4000){retryCallback=fn;return 0;}
+   return setTimeout(fn,ms,...args);
+  };
   const setInterval=w.setInterval.bind(w);
   w.setInterval=(fn,ms,...args)=>{
-   if(ms===12000){poll=fn;return 0;}
+   if(ms===8000){poll=fn;return 0;}
    return setInterval(fn,ms,...args);
   };
  });
@@ -98,16 +115,28 @@ test('foreground checks receive new entries without a manual sync and defer dirt
  await eventually(()=>hasCloudEntry('auto-sent'),'committed change did not reach Drive automatically');
 
  phone.openSettings();
+ assert.equal(phone.document.getElementById('financeUpdateLink').href,'https://finance.test/update.html');
  visible=true;
+ failNextPhoneRead=true;
  phone.document.dispatchEvent(new phone.Event('visibilitychange'));
- await eventually(()=>ledger(phone).data.some(e=>e.id==='auto-sent'),'returning to the app did not pull while idle Settings is open');
+ await eventually(()=>!!retryCallback,'a failed automatic read did not schedule a retry');
+ assert.equal(ledger(phone).data.length,1);
+ let clockOffset=4500;
+ phone.Date.now=()=>Date.now()+clockOffset;
+ retryCallback();
+ await eventually(()=>ledger(phone).data.some(e=>e.id==='auto-sent'),'the automatic retry did not pull while idle Settings is open');
+
+ clockOffset+=8000;
+ poll();
+ await eventually(()=>lastPhoneRead?.body.knownId===backend.post({action:'sync-read'}).head.backupId,
+  'a phone with a verified local copy did not send the shared version ID');
+ assert.equal(lastPhoneRead.response.backup,undefined,'unchanged history should not be downloaded again');
 
  const limit=phone.document.getElementById('creditLimitInput');
  limit.value='4510';
  await old.mutate('entry',s=>s.data.push({...sample(),id:'deferred-pull'}));
  await eventually(()=>hasCloudEntry('deferred-pull'),'second edit did not sync automatically');
- const realNow=Date.now();
- phone.Date.now=()=>realNow+12000;
+ clockOffset+=8000;
  poll();
  await eventually(()=>phone.document.getElementById('deviceSyncStatus').textContent.includes('დაასრულე ფორმის'),'visible polling did not check for changes');
  assert.equal(limit.value,'4510');
@@ -124,13 +153,19 @@ test('new phone restores the cloud ledger then both devices sync offline edits a
  const envelope=w=>JSON.parse(w.localStorage.getItem('finance_v7_mirror'));
  const ledger=w=>JSON.parse(envelope(w).payload);
  const requests=[];
+ // This test manually orders reconnection after both offline edits. The
+ // foreground test above exercises the actual timers and retry behavior.
+ const freezeAutoSync=w=>{
+  const setTimeout=w.setTimeout.bind(w);
+  w.setTimeout=(fn,ms,...args)=>[0,200].includes(ms)?0:setTimeout(fn,ms,...args);
+ };
  const mockFetch=(url,opts)=>({ok:true,json:async()=>{
   if(opts?.method!=='POST')return {protocol:3,deviceSync:1};
   const body=JSON.parse(opts.body);
   requests.push(body);
   return backend.post(body);
  }});
- const {w:old}=await boot([sample()],w=>{w.localStorage.setItem(cloudKey,url);w.localStorage.setItem('finance_v7_cloud_ack','previous-backup');});
+ const {w:old}=await boot([sample()],w=>{freezeAutoSync(w);w.localStorage.setItem(cloudKey,url);w.localStorage.setItem('finance_v7_cloud_ack','previous-backup');});
  old.AbortSignal=AbortSignal;
  old.fetch=mockFetch;
  old.localStorage.setItem(cloudKey+'_token','T'.repeat(32));
@@ -139,7 +174,7 @@ test('new phone restores the cloud ledger then both devices sync offline edits a
  const invite=old.document.getElementById('inviteCode').value;
  assert.match(invite,/^FINANCE1:/);
  assert.equal(backend.files.size,1);
- const {w:phone}=await boot(undefined,w=>{w.AbortSignal=AbortSignal;w.fetch=mockFetch;});
+ const {w:phone}=await boot(undefined,w=>{freezeAutoSync(w);w.AbortSignal=AbortSignal;w.fetch=mockFetch;});
  assert.equal(phone.document.getElementById('setupGate').hidden,false);
  const beforeJoin=requests.length;
  phone.openSyncJoin();

@@ -6,7 +6,7 @@ var FINANCE_APP='https://giorgi17mp.github.io/financing-/';
 function reply_(x){return ContentService.createTextOutput(JSON.stringify(x)).setMimeType(ContentService.MimeType.JSON);}
 function props_(){return PropertiesService.getScriptProperties();}
 function sha_(s){return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,s,Utilities.Charset.UTF_8).map(function(b){return ('0'+((b+256)%256).toString(16)).slice(-2);}).join('');}
-function doGet(e){var params=e&&e.parameter||{};if(params.state||params.code||params.error)return finishDropboxOAuth_(params);return reply_({protocol:3,deviceSync:1});}
+function doGet(e){var params=e&&e.parameter||{};if(params.state||params.code||params.error)return finishDropboxOAuth_(params);return reply_({protocol:3,deviceSync:1,independentSyncReads:true});}
 function authorized_(x){var s=props_().getProperty('FINANCE_TOKEN');return s&&s.length>=32&&x.token===s;}
 function schedulerEnabled_(){return ScriptApp.getProjectTriggers().some(function(t){return t.getHandlerFunction()==='financeHourly';});}
 function folder_(){var p=props_(),id=p.getProperty('FINANCE_FOLDER_ID');if(id)return DriveApp.getFolderById(id);var f=DriveApp.createFolder('FinanceAppBackupsV3');p.setProperty('FINANCE_FOLDER_ID',f.getId());return f;}
@@ -23,12 +23,14 @@ function doPost(e){
   var owner=authorized_(x);
   if(!owner&&x.action!=='sync-pair-claim'&&!pairedAuthorized_(x))
    return reply_({ok:false,error:'unauthorized'});
+  // The current pointer references a fully saved, immutable Drive file.
+  // Authorized readers can fetch it while a writer verifies Dropbox.
+  if(x.action==='sync-read')return reply_(readSync_(x,props_()));
   lock.waitLock(25000);
   var p=props_();
   if(x.action==='sync-pair-claim')return reply_(claimSyncInvite_(x.code,p));
   // Recheck after acquiring the lock so a revoked device cannot race a write.
   if(!owner&&!pairedAuthorized_(x))return reply_({ok:false,error:'unauthorized'});
-  if(x.action==='sync-read')return reply_(readSync_(x,p));
   if(x.action==='sync-write')return reply_(writeSync_(x,p));
   if(x.action==='sync-pair-create')return reply_(createSyncInvite_(x,p));
   if(x.action==='sync-revoke-all'){

@@ -48,3 +48,19 @@ test('concurrent stale or legacy writes cannot move the shared Drive head',()=>{
  assert.equal(unchanged.backup,undefined);
  assert.equal(unchanged.destinations.dropbox.verified,true);
 });
+
+test('paired phones can read the verified Drive version during another backup',()=>{
+ const b=backend(),first=backup();
+ b.post({backup:first});
+ const {code}=b.post({action:'sync-pair-create',expectedId:first.backupId,expectedSha:first.sha256});
+ const {deviceToken}=b.post({action:'sync-pair-claim',token:'',code});
+ b.c.LockService.getScriptLock=()=>({
+  waitLock(){throw Error('writer still uploading to Dropbox');},
+  hasLock:()=>false
+ });
+ const response=b.post({action:'sync-read',token:deviceToken});
+ assert.deepEqual(response.backup,first);
+ assert.equal(response.destinations.google.verified,true);
+ assert.equal(b.post({action:'sync-read',token:'invalid'}).error,'unauthorized');
+ assert.equal(b.post({action:'sync-write',token:deviceToken,backup:first}).ok,false);
+});
