@@ -46,7 +46,7 @@ async function connectPhoneNotifications(){try{const preferences=notificationPre
 async function testPhoneNotification(){try{const ack=await cloudRequest({action:'test-push',deviceId:getDeviceId()});if(!ack.accepted)throw Error('ტესტი ვერ გაიგზავნა');alert('შეტყობინება გაგზავნილია Firebase-ში. გადაამოწმე, გამოჩნდა თუ არა ამ ტელეფონზე — გაგზავნის პასუხი მიღების გარანტია არ არის.');}catch(e){fail(e);}}
 async function disconnectPhoneNotifications(){try{await cloudRequest({action:'unsubscribe',deviceId:getDeviceId()});await FinancePush.disconnect(readPushConfig());localStorage.removeItem('finance_v8_push_registered');openNotificationSettings();}catch(e){fail(e);}}
 navigator.serviceWorker?.addEventListener('message',event=>{if(event.data?.type==='OPEN_REMINDERS'&&ready)openReminderManager();});
-void initialize().then(()=>{if(ready)void resumePhoneNotifications();if(ready&&new URL(location.href).searchParams.get('reminders')==='1')openReminderManager();});
+void initialize().then(()=>{if(ready)void resumePhoneNotifications();if(ready&&new URL(location.href).searchParams.get('reminders')==='1')openReminderManager();void openRecoveryLink();});
 
 // Connection feedback stays beside the action, including on small screens.
 function updateCloudControls(){

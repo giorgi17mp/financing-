@@ -1,6 +1,7 @@
 /* Synchronize the existing local ledger against the same private Drive backups. */
 'use strict';
 const SYNC_ACK='finance_device_sync_ack', URL_PATTERN=/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
+const PAIR_PATTERN=/^FINANCE1:([A-Za-z0-9_-]{10,200}):([a-f0-9]{32})$/;
 const GOOGLE_ACK='finance_v7_cloud_ack', DROPBOX_ACK='finance_v8_dropbox_ack', DROPBOX_ERROR='finance_v8_dropbox_error';
 let syncConnectionUrl=safeGet(CLOUD_KEY), syncStatus='', syncEnabled=false, syncReview=null;
 const SYNC_POLL_MS=8000, SYNC_RETRY_MIN_MS=4000, SYNC_RETRY_MAX_MS=24000;
@@ -367,19 +368,31 @@ async function copySyncInvite(){
  try{await navigator.clipboard.writeText(syncDraftInvite);toast('კოდი დაკოპირდა');}
  catch{$('inviteCode').select();}
 }
-function openSyncJoin(){
+function openSyncJoin(recoveryCode){
  if(syncPhysicalBusy)return;
- tool('ძველი ტელეფონის დაკავშირება',`
-  <p>ძველ ტელეფონზე გახსენი პარამეტრები და აირჩიე „სხვა ტელეფონის დამატება“. ჩასვი იქ შექმნილი კოდი.</p>
-  <div class="form"><label>დაკავშირების კოდი<textarea id="joinCode" rows="3"
+ tool(recoveryCode?'ამ ტელეფონის ქლაუდთან დაკავშირება':'ძველი ტელეფონის დაკავშირება',`
+  <p>${recoveryCode?'ერთჯერადი ბმულით მიიღებ ქლაუდში დადასტურებულ ისტორიას.':'ძველ ტელეფონზე გახსენი პარამეტრები და აირჩიე „სხვა ტელეფონის დამატება“. ჩასვი იქ შექმნილი კოდი.'}</p>
+  <div class="form"><label ${recoveryCode?'hidden':''}>დაკავშირების კოდი<textarea id="joinCode" rows="3"
       autocapitalize="off" autocomplete="off" spellcheck="false"></textarea></label>
-    <button id="joinSyncAction" class="save" onclick="joinDeviceSync()">დაკავშირება და მონაცემების მიღება</button>
+    <button id="joinSyncAction" class="save" onclick="joinDeviceSync(${!!recoveryCode})">დაკავშირება და მონაცემების მიღება</button>
   </div><p id="joinSyncStatus" role="status" aria-live="polite"></p>`);
+ if(recoveryCode)$('joinCode').value=recoveryCode;
 }
-async function joinDeviceSync(){
+async function openRecoveryLink(){
+ const code=location.hash.slice('#recover='.length);
+ if(!location.hash.startsWith('#recover=')||!PAIR_PATTERN.test(code))return;
+ history.replaceState(history.state,'',location.pathname+location.search);
+ if(safeGet(CLOUD_KEY)||safeGet(CLOUD_KEY+'_token')){
+  tool('ეს მოწყობილობა უკვე დაკავშირებულია','<p>გახსენი აღდგენის ბმული იმ ტელეფონზე და ბრაუზერში, სადაც ქლაუდის კავშირი გაქრა.</p>');
+  return;
+ }
+ openSyncJoin(code);
+ await joinDeviceSync(true);
+}
+async function joinDeviceSync(recoveryLink=false){
  if(syncPhysicalBusy||cloudBusy||saving)return;
  const note=$('joinSyncStatus'),button=$('joinSyncAction');
- const match=/^FINANCE1:([A-Za-z0-9_-]{10,200}):([a-f0-9]{32})$/.exec($('joinCode').value.trim());
+ const match=PAIR_PATTERN.exec($('joinCode').value.trim());
  if(!match){note.textContent='ჩასვი სრული კოდი ძველი ტელეფონიდან.';return;}
  if(!store?.db||(!ready&&!initialSyncAllowed)){note.textContent='ამ ტელეფონის საცავს ჯერ შემოწმება სჭირდება.';return;}
  const url='https://script.google.com/macros/s/'+match[1]+'/exec';
@@ -398,6 +411,7 @@ async function joinDeviceSync(){
   backupRetryAt=0;
   if($('joinCode'))$('joinCode').value='';
   closeModal('toolsModal');
+  if(recoveryLink&&ready){await openCloudRecovery();return;}
   await syncCloud(true);
   if(syncReview){reviewDeviceSync();return;}
   if(ready&&protectionState().google){

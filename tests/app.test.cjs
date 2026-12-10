@@ -17,6 +17,33 @@ test('backup export uses the verified visible snapshot and distinguishes its fil
  w.FinanceStorage.Store.prototype.read=async()=>JSON.parse(before.content);
  await assert.rejects(w.checkedExport(),/მონაცემები შეიცვალა/);
 });
+test('one-time recovery link pairs an unconnected phone and previews by reading only',async()=>{
+ const backend=require('./mock-backend.cjs')(),storage=require('../storage.js');
+ const {w}=await boot([sample()]);
+ const old=JSON.parse(w.localStorage.getItem('finance_v7_mirror'));
+ const state=await storage.unpack(old);
+ state.data.push({...sample(),id:'newer-on-fold'});
+ const newest=await storage.pack(state,2,'entry');
+ assert.equal(backend.post({backup:newest}).ok,true);
+ const {code}=backend.post({action:'sync-pair-create',expectedId:newest.backupId,expectedSha:newest.sha256});
+ const link='#recover=FINANCE1:TESTDEPLOYMENTTEST:'+code;
+ const actions=[];
+ w.AbortSignal=AbortSignal;
+ w.fetch=async(_,opts)=>({ok:true,json:async()=>{
+  const body=JSON.parse(opts.body);actions.push(body.action);return backend.post(body);
+ }});
+ w.history.replaceState(null,'',link);
+ await w.openRecoveryLink();
+ assert.equal(w.location.hash,'');
+ assert.match(w.document.getElementById('toolsContent').textContent,/ქლაუდის ასლი.*ამ ტელეფონის ასლი/s);
+ assert.equal(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).backupId,old.backupId);
+ assert.deepEqual(actions,['sync-pair-claim','sync-read']);
+ const token=w.localStorage.getItem('finance_final_cloud_v6_token');
+ w.history.replaceState(null,'',link);
+ await w.openRecoveryLink();
+ assert.equal(w.localStorage.getItem('finance_final_cloud_v6_token'),token);
+ assert.deepEqual(actions,['sync-pair-claim','sync-read']);
+});
 test('empty phone shows connection errors and retries cloud recovery without uploading',async()=>{
  const backend=require('./mock-backend.cjs')();
  const url='https://script.google.com/macros/s/TESTDEPLOYMENTTEST/exec';
