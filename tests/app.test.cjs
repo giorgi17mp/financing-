@@ -5,6 +5,18 @@ const sample=()=>({id:'test-1',date:'2026-09-01',type:'income',amount:10,gelAmou
 async function boot(legacy,configure){const d=new JSDOM(html,{url:'https://finance.test/',runScripts:'dangerously',beforeParse(w){Object.defineProperty(w,'crypto',{value:webcrypto});w.TextEncoder=TextEncoder;w.indexedDB=new IDBFactory();w.alert=msg=>w.lastAlert=msg;w.scrollTo=()=>{};w.confirm=()=>true;if(configure)configure(w);if(legacy!==undefined){w.localStorage.setItem('finance_final_data_v6',typeof legacy==='string'?legacy:JSON.stringify(legacy));w.localStorage.setItem('finance_final_reminders_v6','[]');}}});const w=d.window;opened.push(w);w.eval(fs.readFileSync('storage.js','utf8'));for(const file of ['reminder-core.js','app.js','sync-core.js','device-sync.js','experience.js']){const script=w.document.createElement('script');script.textContent=fs.readFileSync(file,'utf8');w.document.body.append(script);}for(let i=0;i<100&&!w.document.getElementById('storageBanner').textContent.includes('შენახულია')&&w.document.getElementById('setupGate').hidden;i++)await new Promise(r=>setTimeout(r,5));return {w,close:()=>w.close()};}
 test('legacy migration preserves records, empty reminders, settings; never injects old bundled history',async()=>{const {w,close}=await boot([sample()]);assert.match(w.document.getElementById('storageBanner').textContent,/შენახულია/);const e=JSON.parse(w.localStorage.getItem('finance_v7_mirror'));const s=JSON.parse(e.payload);assert.equal(s.data[0].id,'test-1');assert.deepEqual(s.reminders,[]);assert.equal(w.localStorage.getItem('finance_final_data_v6'),JSON.stringify([sample()]));close();});
 test('corrupt legacy data blocks writes and is never replaced',async()=>{const {w,close}=await boot('{bad');assert.equal(w.document.getElementById('setupGate').hidden,false);assert.equal(w.localStorage.getItem('finance_v7_mirror'),null);assert.equal(w.localStorage.getItem('finance_final_data_v6'),'{bad');close();});
+test('backup export uses the verified visible snapshot and distinguishes its file from older versions',async()=>{
+ const {w}=await boot([sample()]);
+ const before=await w.checkedExport();
+ await w.mutate('entry',s=>s.data.push({...sample(),id:'new-export-item'}));
+ const after=await w.checkedExport();
+ const envelope=JSON.parse(after.content);
+ assert.notEqual(before.name,after.name);
+ assert.ok(after.name.endsWith('-'+envelope.sha256.slice(0,12)+'.json'));
+ assert.ok((await w.FinanceStorage.unpack(envelope)).data.some(entry=>entry.id==='new-export-item'));
+ w.FinanceStorage.Store.prototype.read=async()=>JSON.parse(before.content);
+ await assert.rejects(w.checkedExport(),/მონაცემები შეიცვალა/);
+});
 test('empty phone shows connection errors and retries cloud recovery without uploading',async()=>{
  const backend=require('./mock-backend.cjs')();
  const url='https://script.google.com/macros/s/TESTDEPLOYMENTTEST/exec';
@@ -34,6 +46,51 @@ test('empty phone shows connection errors and retries cloud recovery without upl
  assert.equal(get('setupGate').hidden,true);
  assert.deepEqual(JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload),state);
  assert.deepEqual(posts,['sync-read','sync-read']);
+});
+test('an old file cannot replace the other phone, and local recovery verifies the latest cloud copy',async()=>{
+ const backend=require('./mock-backend.cjs')();
+ const fsStorage=require('../storage.js');
+ const url='https://script.google.com/macros/s/TESTDEPLOYMENTTEST/exec';
+ const cloudKey='finance_final_cloud_v6',token='T'.repeat(32);
+ const {w}=await boot([sample()]);
+ const saved=()=>JSON.parse(w.localStorage.getItem('finance_v7_mirror'));
+ const older=saved();
+ await w.mutate('entry',s=>s.data.push({...sample(),id:'latest-fold',amount:700}));
+ const latest=saved();
+ assert.ok(backend.post({backup:latest}).ok);
+ assert.ok(backend.post({action:'sync-pair-create',expectedId:latest.backupId,expectedSha:latest.sha256}).ok);
+ const posts=[];
+ w.AbortSignal=AbortSignal;
+ w.fetch=async(_,options)=>({ok:true,json:async()=>{
+  if(options?.method!=='POST')return {protocol:3,deviceSync:1};
+  const body=JSON.parse(options.body);posts.push(body.action);
+  return backend.post(body);
+ }});
+ w.localStorage.setItem(cloudKey,url);w.localStorage.setItem(cloudKey+'_token',token);
+ await w.syncCloud(true);
+ const doc=w.document;
+ await w.restoreBackup({target:{files:[{name:'older.json',size:100,text:async()=>JSON.stringify(older)}]}});
+ assert.match(doc.getElementById('toolsContent').textContent,/older\.json.*დებიტი/s);
+ await w.applyImport(true);
+ await w.mutate('entry',s=>s.data.push({...sample(),id:'local-after-import'}));
+ assert.equal(saved().syncReviewRequired,true);
+ assert.equal(saved().syncBase,undefined);
+ for(let i=0;i<100&&doc.getElementById('cloudRecoveryButton').disabled;i++)await new Promise(r=>setTimeout(r,5));
+ await w.syncCloud(true);
+ assert.equal(backend.post({action:'sync-read'}).head.backupId,latest.backupId);
+ await w.openCloudRecovery();
+ assert.match(doc.getElementById('toolsContent').textContent,/ქლაუდის ასლი.*ამ ტელეფონის ასლი/s);
+ const newerState=await fsStorage.unpack(latest);
+ newerState.data.push({...sample(),id:'next-fold',amount:500});
+ const newer=await fsStorage.pack(newerState,latest.revision+1,'entry');
+ assert.ok(backend.post({action:'sync-write',expectedId:latest.backupId,expectedSha:latest.sha256,backup:newer}).ok);
+ await w.applySyncReview();
+ assert.equal(saved().syncReviewRequired,true,'the user must see the newer cloud snapshot first');
+ await w.applySyncReview();
+ assert.deepEqual(JSON.parse(saved().payload),newerState);
+ assert.equal(saved().syncReviewRequired,undefined);
+ assert.ok(posts.length>3);
+ assert.ok(posts.every(action=>action==='sync-read'));
 });
 test('save, delete, trash restore, undo and reloadable backups use one store',async()=>{const {w,close}=await boot([sample()]);w.openEntry();w.document.getElementById('entryDate').value='2026-10-01';w.document.getElementById('entryAmount').value='22.55';await w.saveEntry();let s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);assert.equal(w.document.getElementById('entryModal').style.display,'none');await w.deleteEntry('test-1');s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,1);assert.equal(s.trash.length,1);await w.restoreTrash(0);s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);await w.undoLast();s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.trash.length,1);assert.equal(s.data.length,1);close();});
 test('save failure leaves editor and original data intact',async()=>{const {w,close}=await boot([sample()]);w.openEntry();w.document.getElementById('entryDate').value='2026-10-01';w.document.getElementById('entryAmount').value='50';w.FinanceStorage.Store.prototype.commit=async()=>{throw new DOMException('full','QuotaExceededError')};await w.saveEntry();const s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,1);assert.equal(w.document.getElementById('entryModal').style.display,'flex');assert.equal(w.document.getElementById('entryAmount').value,'50');assert.match(w.lastAlert,/საცავი სავსეა/);close();});

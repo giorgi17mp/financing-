@@ -101,6 +101,18 @@ async function findSyncBase(local,ack){
  return row?{id:row.backupId,sha:row.sha256}:null;
 }
 function unchangedLocal(snapshot){return !saving&&store.current?.backupId===snapshot?.backupId;}
+function verifiedSyncHead(response){
+ if(response.deviceSync!==1||!response.enabled||!response.head)throw Error('ქლაუდის სინქრონიზებული ასლი ვერ მოიძებნა.');
+ const {head,destinations}=response;
+ if(destinations?.google?.verified!==true||destinations.google.sha256!==head.sha256)
+  throw Error('Google Drive ასლი ვერ დადასტურდა');
+ return head;
+}
+async function verifiedSyncState(response,head){
+ if(response.backup?.backupId!==head.backupId||response.backup.sha256!==head.sha256)
+  throw Error('ქლაუდის ასლი ვერ დადასტურდა');
+ return F.unpack(response.backup);
+}
 function hasOpenSyncEditor(){
  const shown=Array.from(document.querySelectorAll('.modal')).filter(modal=>modal.style.display==='flex');
  return shown.some(modal=>{
@@ -137,6 +149,10 @@ async function savePulledState(state,head,reason){
  }finally{document.body.inert=wasInert;saving=false;}
 }
 async function legacyCloudBackup(info,local,force,initialOnly=false){
+ if(F.needsSyncReview(local)){
+  syncStatus='შემოტანილი ასლის გასაგზავნად ჯერ საჭიროა სინქრონიზებული ისტორიის შემოწმება.';
+  return;
+ }
  if(!local||!ready||(!legacyConnectionProven&&!initialOnly)){
   syncStatus='ძველ ტელეფონზე აირჩიე „სხვა ტელეფონის დამატება“.';
   return;
@@ -160,6 +176,7 @@ async function legacyCloudBackup(info,local,force,initialOnly=false){
 
 async function syncCloud(force=false,urgent=false,manualSetup=false){
  if(!store?.db||(!ready&&!initialSyncAllowed))return;
+ if(syncReview?.kind==='restore'&&$('toolsModal').style.display==='flex')return;
  if(cloudBusy||saving){if(urgent)queueDeviceSync(750);return;}
  if(!safeGet(CLOUD_KEY)||!safeGet(CLOUD_KEY+'_token'))return;
  if(!navigator.onLine){syncStatus='ინტერნეტის დაბრუნებას ელოდება';updateBackupStatus();return;}
@@ -173,6 +190,7 @@ async function syncCloud(force=false,urgent=false,manualSetup=false){
  updateBackupStatus();
  try{
   const local=store.current;
+  const reviewRequired=F.needsSyncReview(local);
   // Probe older deployments once per page so they can continue backup-only operation.
   if(!syncCapability){
    const response=await fetch(safeGet(CLOUD_KEY),{cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(15000)});
@@ -183,39 +201,40 @@ async function syncCloud(force=false,urgent=false,manualSetup=false){
   }
   if(syncCapability.deviceSync!==1){await legacyCloudBackup(syncCapability,local,force);return;}
   const ack=readSyncAck();
-  const ancestor=await findSyncBase(local,ack);
+  const ancestor=reviewRequired?null:await findSyncBase(local,ack);
   // A pulled snapshot gets a local ID. Check the shared ID when the payload
   // is already verified against it, so an idle phone need not download it again.
   const hasSharedCopy=!force&&local&&ack?.revision===local.revision&&
    ack.sha===local.sha256&&safeGet(GOOGLE_ACK)===local.backupId;
-  const knownId=hasSharedCopy?ack.id:local?.backupId, knownSha=local?.sha256;
+  const knownId=reviewRequired?undefined:hasSharedCopy?ack.id:local?.backupId;
+  const knownSha=reviewRequired?undefined:local?.sha256;
   const response=await cloudRequest({action:'sync-read',knownId,knownSha,baseId:ancestor?.id});
   if(response.deviceSync!==1)throw Error('სინქრონიზაციის პასუხი ვერ დადასტურდა');
   syncEnabled=response.enabled===true;
   if(!syncEnabled){await legacyCloudBackup(syncCapability,local,force,manualSetup&&response.hasBackup===false&&!legacyConnectionProven);return;}
   if(!unchangedLocal(local)){queueDeviceSync();return;}
-  if(!response.head)throw Error('ქლაუდში ასლი ვერ მოიძებნა');
-  const head=response.head;
+  const head=verifiedSyncHead(response);
   if(head.backupId===knownId&&head.sha256===knownSha){
    // Retry the third copy on request; routine reads do not create any files.
    if(force&&!response.destinations?.dropbox?.verified)await sendSync(local,head);
    else acknowledgeSync(local,head,response.destinations);
    return;
   }
-  if(response.backup?.backupId!==head.backupId||response.backup.sha256!==head.sha256)
-   throw Error('ქლაუდის ასლი ვერ დადასტურდა');
-  const remote=await F.unpack(response.backup);
+  const remote=await verifiedSyncState(response,head);
   backupRetryAt=0;
   backupFailures=0;
   if(!unchangedLocal(local)){queueDeviceSync();return;}
   const fresh=!local||(local.reason==='initialize'&&!committed?.data.length&&!committed?.trash?.length);
   const same=local&&FinanceSync.equal(committed,remote);
   if(same){
-   if(force&&!response.destinations?.dropbox?.verified)await sendSync(response.backup,head,local);
+   if(reviewRequired){
+    if(deferIncomingSync())return;
+    acknowledgeSync(await savePulledState(remote,head,'sync-resolution'),head,response.destinations);
+   }else if(force&&!response.destinations?.dropbox?.verified)await sendSync(response.backup,head,local);
    else acknowledgeSync(local,head,response.destinations);
    return;
   }
-  if(fresh){
+  if(fresh&&!reviewRequired){
    if(deferIncomingSync())return;
    acknowledgeSync(await savePulledState(remote,head,'sync-import'),head,response.destinations);
    return;
@@ -284,9 +303,11 @@ function updateDeviceSyncControls(){
  }
  const note=$('deviceSyncStatus');
  if(!note)return;
- note.textContent=cloudBusy?'მოწმდება…':syncStatus||(configured?
+ note.textContent=cloudBusy?'მოწმდება…':syncStatus||(F.needsSyncReview(store?.current)?
+  'ფაილიდან აღდგენილი ისტორია ამ ტელეფონშია. ქლაუდთან შეერთებისას ჯერ მოხდება ასლების შედარება.':configured?
   'აქ შეგიძლია მეორე ტელეფონის დამატება.':'ძველ ტელეფონზე შექმენი კოდი და აქ შეიყვანე.');
  $('syncNowButton').disabled=cloudBusy||!configured;
+ $('cloudRecoveryButton').disabled=cloudBusy||saving||!ready;
  $('invitePhoneButton').hidden=!ready||!configured||safeGet(CLOUD_KEY+'_token').startsWith('device-');
  $('invitePhoneButton').disabled=cloudBusy||syncPhysicalBusy;
  $('joinPhoneButton').hidden=configured&&ready&&syncEnabled;
@@ -418,9 +439,10 @@ function reviewDeviceSync(){
  const review=syncReview;
  if(!review)return;
  if(review.kind==='restore'){
-  tool('ქლაუდის ასლის ნახვა',`<p>ქლაუდშია <b>${review.remote.data.length}</b> ჩანაწერი. ამ ტელეფონშია <b>${committed.data.length}</b>.</p>
-   <p>ქლაუდის ისტორიის გახსნისას ამ ტელეფონის წინა ვერსია ისტორიაში დარჩება.</p>
-   <div class="actions"><button class="save" onclick="applySyncReview()">ქლაუდის ისტორიის გახსნა</button></div>`);
+  tool('ქლაუდის ასლის ნახვა',`<h3>ქლაუდის ასლი</h3>${snapshotPreview(review.remote,review.head)}
+   <h3>ამ ტელეფონის ასლი</h3>${snapshotPreview(committed,review.local)}
+   <p>აღდგენა მხოლოდ ამ ტელეფონზე ჩაიწერება. მისი წინა ვერსია ისტორიაში დარჩება.</p>
+   <div class="actions"><button class="save" onclick="applySyncReview()">ამ ტელეფონზე აღდგენა</button></div>`);
   return;
  }
  tool('ორივე ტელეფონზე შეცვლილია',`
@@ -434,9 +456,43 @@ function reviewDeviceSync(){
   <p id="syncReviewStatus" role="status"></p>
   <div class="actions"><button class="save" onclick="applySyncReview()">არჩევანის შენახვა</button></div>`);
 }
+async function openCloudRecovery(){
+ if(!ready||cloudBusy||saving)return;
+ if(!safeGet(CLOUD_KEY)||!safeGet(CLOUD_KEY+'_token')){restoreCloudFromGate();return;}
+ cloudBusy=true;
+ updateBackupStatus();
+ try{
+  const local=store.current;
+  const response=await cloudRequest({action:'sync-read'}),head=verifiedSyncHead(response);
+  const remote=await verifiedSyncState(response,head);
+  if(!unchangedLocal(local))throw Error('ამ ტელეფონში მონაცემები შეიცვალა. თავიდან შეამოწმე ქლაუდის ასლი.');
+  syncReview={kind:'restore',local,head,remote};
+  reviewDeviceSync();
+ }catch(e){fail(e);}finally{cloudBusy=false;updateBackupStatus();}
+}
 async function applySyncReview(){
  const review=syncReview;
  if(!review||cloudBusy||saving)return;
+ if(review.kind==='restore'){
+  if(!unchangedLocal(review.local)){closeModal('toolsModal');await openCloudRecovery();return;}
+  if(!confirm('ქლაუდის ისტორია აღდგეს ამ ტელეფონზე? მიმდინარე ვერსია ისტორიაში დარჩება.'))return;
+  cloudBusy=true;
+  updateBackupStatus();
+  try{
+   const response=await cloudRequest({action:'sync-read',knownId:review.head.backupId,knownSha:review.head.sha256});
+   const head=verifiedSyncHead(response);
+   if(head.backupId!==review.head.backupId||head.sha256!==review.head.sha256){
+    const remote=await verifiedSyncState(response,head);
+    syncReview={kind:'restore',local:store.current,head,remote};
+    reviewDeviceSync();
+    return;
+   }
+   if(!unchangedLocal(review.local))throw Error('ამ ტელეფონში მონაცემები შეიცვალა. თავიდან შეამოწმე ქლაუდის ასლი.');
+   acknowledgeSync(await savePulledState(review.remote,head,'sync-resolution'),head,response.destinations);
+   closeModal('toolsModal');
+  }catch(e){fail(e);}finally{cloudBusy=false;updateBackupStatus();}
+  return;
+ }
  if(!unchangedLocal(review.local)){
   closeModal('toolsModal');
   await syncCloud(true);
@@ -449,9 +505,8 @@ async function applySyncReview(){
   if(!value){$('syncReviewStatus').textContent='აირჩიე ვარიანტი თითოეულ განსხვავებაზე.';return;}
   choices[item.id]=value;
  }
- if(review.kind==='restore'&&!confirm('გაიხსნას ქლაუდის ისტორია? ამ ტელეფონის ისტორია წინა ვერსიად შეინახება.'))return;
  try{
-  const state=review.kind==='restore'?review.remote:FinanceSync.merge(review.base,committed,review.remote,choices).state;
+  const state=FinanceSync.merge(review.base,committed,review.remote,choices).state;
   const local=await savePulledState(state,review.head,'sync-resolution');
   if(FinanceSync.equal(state,review.remote))acknowledgeSync(local,review.head,review.destinations);
   syncReview=null;

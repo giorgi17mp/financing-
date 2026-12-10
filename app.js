@@ -86,7 +86,23 @@ function openMonthClose(){openMonthlyExpenses();}function openMoneyMovement(){op
 function openReconcile(){if(!committed)return;const b=committed.base;tool('საწყისი ბალანსების შემოწმება','<p class="hint">მიუთითე არჩეული დღის ბოლოს არსებული ბალანსები. ამ დღის და უფრო ძველი ოპერაციები ისტორიაში დარჩება, მაგრამ ბალანსს მეორედ არ დაემატება. ცვლილების წინ ძველი ვერსია შენარჩუნდება.</p><div class="form"><label>თარიღი<input id="baseDate" type="date" value="'+b.as_of+'"></label><label>დებიტი USD<input id="baseDebit" type="number" step="0.01" value="'+b.debit+'"></label><label>საკრედიტო დავალიანება USD<input id="baseCredit" type="number" step="0.01" value="'+b.credit+'"></label><label>საქართველოს ბალანსი GEL<input id="baseGeorgia" type="number" step="0.01" value="'+b.georgia+'"></label></div><div class="actions"><button class="save" onclick="saveBase()">ბალანსების შენახვა</button></div>');}
 async function saveBase(){try{const date=checkedDate('baseDate');if(date>todayStr())throw Error('საწყისი თარიღი მომავალში ვერ იქნება');const b={as_of:date};for(const [k,id] of [['debit','baseDebit'],['credit','baseCredit'],['georgia','baseGeorgia']]){if($(id).value==='')throw Error('ყველა ბალანსი აუცილებელია');b[k]=Number($(id).value);if(!Number.isFinite(b[k])||Math.abs(b[k]*100-Math.round(b[k]*100))>.0001)throw Error('არასწორი თანხა');}if(!confirm('ბალანსები გადაითვლება '+date+' დღის ბოლოს მითითებული თანხებიდან. გავაგრძელოთ?'))return;if(await mutate('reconcile',s=>s.base=b))closeModal('toolsModal');}catch(e){fail(e);}}
 function downloadText(text,name,type='application/json'){const blob=new Blob([text],{type}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
-function downloadBackup(){if(!store?.current)return exportRescue();downloadText(JSON.stringify(store.current,null,2),'finance-'+todayStr()+'-r'+store.current.revision+'.json');try{localStorage.setItem('finance_v7_exported',new Date().toISOString());}catch{}toast('ფაილის ჩამოტვირთვა მოთხოვნილია — შეამოწმე Downloads');updateBackupStatus();}
+async function checkedExport(){
+ if(saving)throw Error('დაელოდე მიმდინარე შენახვას და ისევ სცადე.');
+ const envelope=await store.read();
+ const state=await F.unpack(envelope);
+ if(saving||envelope.backupId!==store.current?.backupId||!FinanceSync.equal(state,committed))
+  throw Error('მონაცემები შეიცვალა. განაახლე გვერდი და თავიდან ჩამოტვირთე ასლი.');
+ const stamp=new Date(envelope.at).toISOString().replace(/[:.]/g,'-');
+ return {content:JSON.stringify(envelope,null,2),name:`finance-${stamp}-r${envelope.revision}-${envelope.sha256.slice(0,12)}.json`};
+}
+async function downloadBackup(){
+ if(!store?.current)return exportRescue();
+ try{
+  const {content,name}=await checkedExport();downloadText(content,name);
+  try{localStorage.setItem('finance_v7_exported',new Date().toISOString());}catch{}
+  toast('ასლი ჩამოიტვირთება ფაილად '+name);updateBackupStatus();
+ }catch(e){fail(e);}
+}
 async function exportRescue(){const raw={format:'finance-rescue-raw',at:new Date().toISOString(),local:{}};for(const k of [DATA_KEY,REM_KEY,PAID_KEY,SETTINGS_KEY,BACKUP_KEY,F.KEY]){try{raw.local[k]=localStorage.getItem(k);}catch(e){raw.local[k]='UNREADABLE';}}try{raw.primary=await store?.read();raw.history=await store?.history();}catch{}downloadText(JSON.stringify(raw,null,2),'finance-diagnostic-copies-'+todayStr()+'.json');}
 function exportCSV(){const quote=v=>'"'+String(v??'').replace(/^[=+@\-\t\r]/,"'$&").replace(/"/g,'""')+'"',rows=[['id','date','type','category','amount','currency','received_GEL','description','source'],...filteredRows().map(e=>[e.id,e.date,e.type,e.category,e.amount,e.type.startsWith('georgia_')?'GEL':'USD',e.gelAmount||0,e.desc,e.source])];downloadText('\ufeff'+rows.map(r=>r.map(quote).join(',')).join('\r\n'),'finance-filtered-'+todayStr()+'.csv','text/csv;charset=utf-8');}
 async function restoreBackup(ev){
@@ -100,23 +116,45 @@ async function restoreBackup(ev){
   const state=legacy
    ?F.validate({...snapshot,base:snapshot.base||committed?.base||{...BASE_SNAPSHOT},trash:snapshot.trash||[]})
    :await F.unpack(snapshot);
-  importCandidate=F.clone(state);
+  importCandidate={state:F.clone(state),expectedId:store?.current?.backupId};
   const validEntries=state.data.filter(entry=>F.validDate(entry.date));
   const newest=validEntries.reduce((latest,entry)=>entry.date>latest?entry.date:latest,'');
   const invalid=state.data.length-validEntries.length;
   const existing=new Map((committed?.data||[]).map(entry=>[entry.id,JSON.stringify(entry)]));
   const conflicts=state.data.filter(entry=>existing.has(entry.id)&&existing.get(entry.id)!==JSON.stringify(entry)).length;
   tool('ასლის შემოტანის შემოწმება',
-   '<p><b>'+state.data.length+'</b> ჩანაწერი • '+state.reminders.length+' რემაინდერი</p>'+
+   '<p class="hint">'+esc(file.name||'JSON ასლი')+'</p><h3>ფაილში შენახული მონაცემები</h3>'+snapshotPreview(state,legacy?null:snapshot)+
    (newest?'<p>უახლესი ჩანაწერის თარიღი · '+esc(newest)+'</p>':'')+
    '<p>'+invalid+' არასწორი კალენდარული თარიღი • '+conflicts+' განსხვავებული ჩანაწერი იგივე ID-ით</p>'+
    (legacy?'<p class="pendingNote">ძველი ფორმატი: საკონტროლო ჯამი არ აქვს. თუ ფაილში საწყისი ბალანსი არ იყო, გამოიყენება '+esc(state.base.as_of)+' დღის საწყისი ბალანსი. შემოტანის შემდეგ გადაამოწმე.</p>':'<p>ფაილის SHA-256 მთლიანობა დადასტურებულია.</p>')+
+   (committed?'<h3>ამ ტელეფონში შენახული მონაცემები</h3>'+snapshotPreview(committed,store.current):'')+
    '<p class="hint">გაერთიანება დაამატებს მხოლოდ ახალ ID-ებს; იგივე ID-ზე არსებული ჩანაწერი დარჩება. რემაინდერები და პარამეტრები გაერთიანებისას უცვლელია. სრული ჩანაცვლება შეცვლის მიმდინარე მდგომარეობას და შეინარჩუნებს წინა ვერსიას.</p>'+
    '<div class="actions">'+(committed?'<button class="cancel" onclick="applyImport(false)">მხოლოდ ახალი ჩანაწერების დამატება</button>':'')+
    '<button class="save" onclick="applyImport(true)">სრული ასლის შემოტანა</button></div>');
- }catch(e){fail(e);}
+ }catch(e){importCandidate=null;fail(e);}
 }
-async function applyImport(replace){if(!importCandidate||saving)return;if(replace&&!confirm('ამ ასლით ჩანაცვლდეს მიმდინარე მდგომარეობა? არსებული ვერსია ისტორიაში დარჩება.'))return;const candidate=F.clone(importCandidate);let ok=false;if(!committed){try{saving=true;await store.commit(candidate,'import');adopt(candidate);ready=true;$('setupGate').hidden=true;render();ok=true;}catch(e){fail(e);}finally{saving=false;}}else ok=await mutate('import',s=>{if(replace){for(const k of Object.keys(s))delete s[k];Object.assign(s,candidate);}else{const ids=new Set(s.data.map(e=>e.id));for(const e of candidate.data)if(!ids.has(e.id)){s.data.push(e);ids.add(e.id);}}});if(ok){importCandidate=null;closeModal('toolsModal');void syncCloud();}}
+function snapshotPreview(state,envelope){
+ const balances=F.balances(state,todayStr());
+ const timestamp=envelope?.at&&Number.isFinite(Date.parse(envelope.at))?new Date(envelope.at).toLocaleString('ka-GE'):'';
+ return '<p><b>'+state.data.length+'</b> ჩანაწერი • '+state.reminders.length+' რემაინდერი'+(timestamp?' • '+esc(timestamp):'')+'</p>'+
+  '<p>დებიტი '+money(balances.debit)+' · საკრედიტო '+money(balances.credit)+' · საქართველო '+money(balances.georgia,'GEL')+'</p>';
+}
+async function applyImport(replace){
+ if(!importCandidate||saving)return;
+ if(importCandidate.expectedId!==store?.current?.backupId){fail(Error('ამ ტელეფონში მონაცემები შეიცვალა. ფაილი ხელახლა გახსენი შესამოწმებლად.'));return;}
+ if(replace&&!confirm('ამ ტელეფონში გაიხსნას შერჩეული ასლი? მიმდინარე ვერსია ისტორიაში დარჩება.'))return;
+ const candidate=F.clone(importCandidate.state);
+ let ok=false;
+ if(!committed){
+  try{saving=true;await store.commit(candidate,'import');adopt(candidate);ready=true;$('setupGate').hidden=true;render();ok=true;}
+  catch(e){fail(e);}finally{saving=false;}
+ }else ok=await mutate(replace?'import':'import-additions',s=>{
+  if(replace){for(const k of Object.keys(s))delete s[k];Object.assign(s,candidate);return;}
+  const ids=new Set([...s.data,...(s.trash||[]).map(row=>row.entry)].map(e=>e.id));
+  for(const e of candidate.data)if(!ids.has(e.id)){s.data.push(e);ids.add(e.id);}
+ });
+ if(ok){importCandidate=null;closeModal('toolsModal');void syncCloud();}
+}
 let versionRows=[];
 async function openVersions(){if(!store?.db)return;try{versionRows=await store.history();tool('შენახული ვერსიები','<p class="hint">ინახება ბოლო 80 ცვლილება, 60 დღის საკონტროლო ასლები და შემოტანის/ბალანსის ცვლილების ვერსიები. დაბრუნებაც ახალი ვერსიაა.</p>'+versionRows.map((e,i)=>'<div class="toolRow"><b>ვერსია '+e.revision+'</b> • '+esc(new Date(e.at).toLocaleString('ka-GE'))+'<div class="meta">'+esc(e.reason)+'</div><div class="inlineButtons"><button class="pill" onclick="exportVersion('+i+')">ჩამოტვირთვა</button>'+(e.backupId!==store.current?.backupId?'<button class="pill" onclick="restoreVersion('+i+')">ამ ვერსიაზე დაბრუნება</button>':'<span class="meta">მიმდინარე</span>')+'</div></div>').join(''));}catch(e){fail(e);}}
 function exportVersion(i){const e=versionRows[i];if(e)downloadText(JSON.stringify(e,null,2),'finance-version-'+e.revision+'.json');}

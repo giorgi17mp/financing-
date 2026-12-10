@@ -22,6 +22,7 @@ async function pack(state,revision,reason){validate(state);const payload=JSON.st
 async function unpack(e){if(!e||e.format!=='finance-v7'||!Number.isSafeInteger(e.revision)||e.revision<1||typeof e.payload!=='string'||await digest(e.payload)!==e.sha256)throw Error('ასლის მთლიანობა ვერ დადასტურდა');return validate(JSON.parse(e.payload));}
 function request(r){return new Promise((res,rej)=>{r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});}
 function done(tx){return new Promise((res,rej)=>{tx.oncomplete=res;tx.onerror=()=>rej(tx.error||Error('შენახვის შეცდომა'));tx.onabort=()=>rej(tx.error||Error('შენახვა შეწყდა'));});}
+function needsSyncReview(e){return !!e&&(e.syncReviewRequired===true||e.reason==='import'||e.reason==='version-restore');}
 class Store{
  constructor({indexedDB:factory=root.indexedDB,localStorage:local=root.localStorage,name=DB}={}){this.factory=factory;this.local=local;this.name=name;this.current=null;this.recovery=null;this.mirrorWarning='';}
  async open(){const r=this.factory.open(this.name,1);r.onupgradeneeded=()=>{r.result.createObjectStore('current');r.result.createObjectStore('history',{keyPath:'backupId'});};this.db=await new Promise((res,rej)=>{r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);r.onblocked=()=>rej(Error('დახურე აპის სხვა ფანჯრები და სცადე ხელახლა'));});this.db.onversionchange=()=>this.db.close();}
@@ -59,9 +60,9 @@ class Store{
  writeTransaction(){try{return this.db.transaction(['current','history'],'readwrite',{durability:'strict'});}catch(err){if(err.name!=='TypeError')throw err;return this.db.transaction(['current','history'],'readwrite');}}
  async commit(state,reason='edit',syncBase){
  const expected=this.current?.revision||0, e=await pack(clone(state),expected+1,reason);
- const inherited=this.current?.syncBase;
  if(syncBase)e.syncBase={...syncBase,revision:e.revision};
- else if(inherited)e.syncBase=inherited;
+ else if(needsSyncReview(e)||needsSyncReview(this.current))e.syncReviewRequired=true;
+ else if(this.current?.syncBase)e.syncBase=this.current.syncBase;
  const tx=this.writeTransaction(),finished=done(tx),cur=tx.objectStore('current'),hist=tx.objectStore('history');let conflict=false;
  const r=cur.get('state');r.onsuccess=()=>{if((r.result?.revision||0)!==expected||r.result?.backupId!==this.current?.backupId){conflict=true;tx.abort();return;}cur.put(e,'state');hist.put(e);};
  try{await finished;}catch(err){if(conflict)throw Error('სხვა ფანჯარაში შეიცვალა მონაცემები. ეს ცვლილება არ შენახულა. გაიტანე ასლი და განაახლე გვერდი.');throw err;}
@@ -69,11 +70,16 @@ class Store{
  }
  async history(){const rows=await request(this.db.transaction('history').objectStore('history').getAll());return rows.sort((a,b)=>b.revision-a.revision);}
  async prune(){// Keep recent changes, daily checkpoints and every import/migration.
- const rows=await this.history(),days=new Set(),keep=new Set(rows.slice(0,80).map(x=>x.backupId));for(const e of rows){const day=e.at.slice(0,10);if(days.size<60&&!days.has(day)){keep.add(e.backupId);days.add(day);}if(/migration|import|reconcile|sync-resolution/.test(e.reason))keep.add(e.backupId);}
+ const rows=await this.history(),days=new Set(),keep=new Set(rows.slice(0,80).map(x=>x.backupId));
+ for(const [i,e] of rows.entries()){
+  const day=e.at.slice(0,10);if(days.size<60&&!days.has(day)){keep.add(e.backupId);days.add(day);}
+  if(/migration|import|reconcile|sync-resolution|version-restore/.test(e.reason))keep.add(e.backupId);
+  if(['import','sync-resolution','version-restore'].includes(e.reason)&&rows[i+1])keep.add(rows[i+1].backupId);
+ }
  const tx=this.db.transaction('history','readwrite'),finished=done(tx);for(const e of rows)if(!keep.has(e.backupId))tx.objectStore('history').delete(e.backupId);await finished;
  }
 }
 function balances(s,today){const b={debit:cents(s.base.debit),credit:cents(s.base.credit),georgia:cents(s.base.georgia)};for(const e of s.data){if(!validDate(e.date)||e.date<=s.base.as_of||e.date>today)continue;const a=cents(e.amount);if(e.type==='income')b.debit+=a;if(['debit_expense','transfer_georgia','credit_payment'].includes(e.type))b.debit-=a;if(e.type==='credit_expense')b.credit+=a;if(e.type==='credit_payment')b.credit-=a;if(e.type==='transfer_georgia')b.georgia+=cents(e.gelAmount||0);if(e.type==='georgia_expense')b.georgia-=a;if(e.type==='georgia_income')b.georgia+=a;}return Object.fromEntries(Object.entries(b).map(([k,v])=>[k,v/100]));}
-root.FinanceStorage={Store,validate,pack,unpack,validDate,balances,cents,clone,KEY};
+root.FinanceStorage={Store,validate,pack,unpack,validDate,balances,cents,clone,needsSyncReview,KEY};
 if(typeof module!=='undefined')module.exports=root.FinanceStorage;
 })(globalThis);
