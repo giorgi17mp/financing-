@@ -5,6 +5,36 @@ const sample=()=>({id:'test-1',date:'2026-09-01',type:'income',amount:10,gelAmou
 async function boot(legacy,configure){const d=new JSDOM(html,{url:'https://finance.test/',runScripts:'dangerously',beforeParse(w){Object.defineProperty(w,'crypto',{value:webcrypto});w.TextEncoder=TextEncoder;w.indexedDB=new IDBFactory();w.alert=msg=>w.lastAlert=msg;w.scrollTo=()=>{};w.confirm=()=>true;if(configure)configure(w);if(legacy!==undefined){w.localStorage.setItem('finance_final_data_v6',typeof legacy==='string'?legacy:JSON.stringify(legacy));w.localStorage.setItem('finance_final_reminders_v6','[]');}}});const w=d.window;opened.push(w);w.eval(fs.readFileSync('storage.js','utf8'));for(const file of ['reminder-core.js','app.js','sync-core.js','device-sync.js','experience.js']){const script=w.document.createElement('script');script.textContent=fs.readFileSync(file,'utf8');w.document.body.append(script);}for(let i=0;i<100&&!w.document.getElementById('storageBanner').textContent.includes('შენახულია')&&w.document.getElementById('setupGate').hidden;i++)await new Promise(r=>setTimeout(r,5));return {w,close:()=>w.close()};}
 test('legacy migration preserves records, empty reminders, settings; never injects old bundled history',async()=>{const {w,close}=await boot([sample()]);assert.match(w.document.getElementById('storageBanner').textContent,/შენახულია/);const e=JSON.parse(w.localStorage.getItem('finance_v7_mirror'));const s=JSON.parse(e.payload);assert.equal(s.data[0].id,'test-1');assert.deepEqual(s.reminders,[]);assert.equal(w.localStorage.getItem('finance_final_data_v6'),JSON.stringify([sample()]));close();});
 test('corrupt legacy data blocks writes and is never replaced',async()=>{const {w,close}=await boot('{bad');assert.equal(w.document.getElementById('setupGate').hidden,false);assert.equal(w.localStorage.getItem('finance_v7_mirror'),null);assert.equal(w.localStorage.getItem('finance_final_data_v6'),'{bad');close();});
+test('empty phone shows connection errors and retries cloud recovery without uploading',async()=>{
+ const backend=require('./mock-backend.cjs')();
+ const url='https://script.google.com/macros/s/TESTDEPLOYMENTTEST/exec';
+ const state={data:[sample()],reminders:[],reminderPaid:{},settings:{creditLimit:4300,creditTarget:30,reminderTrackingStart:'2026-09'},base:{debit:0,credit:0,georgia:0,as_of:'2026-01-01'},trash:[]};
+ const token='T'.repeat(32),envelope=await require('../storage.js').pack(state,1,'test');
+ await backend.post({token,backup:envelope});
+ await backend.post({token,action:'sync-pair-create',expectedId:envelope.backupId,expectedSha:envelope.sha256});
+ let reject=true;
+ const posts=[];
+ const {w}=await boot(undefined,phone=>{
+  phone.AbortSignal=AbortSignal;
+  phone.localStorage.setItem('finance_final_cloud_v6',url);
+  phone.localStorage.setItem('finance_final_cloud_v6_token',token);
+  phone.fetch=async(_,options)=>({ok:true,json:async()=>{
+   if(options?.method!=='POST')return {protocol:3,deviceSync:1};
+   const body=JSON.parse(options.body);posts.push(body.action);
+   return reject?{ok:false,error:'unauthorized'}:backend.post(body);
+  }});
+ });
+ const get=id=>w.document.getElementById(id);
+ for(let i=0;i<100&&get('gateCloudRestore').disabled;i++)await new Promise(r=>setTimeout(r,5));
+ assert.match(get('gateCloudStatus').textContent,/კავშირი აღარ მოქმედებს/);
+ assert.equal(get('gateStartEmpty').hidden,true);
+ assert.equal(w.localStorage.getItem('finance_v7_mirror'),null);
+ reject=false;
+ await w.restoreCloudFromGate();
+ assert.equal(get('setupGate').hidden,true);
+ assert.deepEqual(JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload),state);
+ assert.deepEqual(posts,['sync-read','sync-read']);
+});
 test('save, delete, trash restore, undo and reloadable backups use one store',async()=>{const {w,close}=await boot([sample()]);w.openEntry();w.document.getElementById('entryDate').value='2026-10-01';w.document.getElementById('entryAmount').value='22.55';await w.saveEntry();let s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);assert.equal(w.document.getElementById('entryModal').style.display,'none');await w.deleteEntry('test-1');s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,1);assert.equal(s.trash.length,1);await w.restoreTrash(0);s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);await w.undoLast();s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.trash.length,1);assert.equal(s.data.length,1);close();});
 test('save failure leaves editor and original data intact',async()=>{const {w,close}=await boot([sample()]);w.openEntry();w.document.getElementById('entryDate').value='2026-10-01';w.document.getElementById('entryAmount').value='50';w.FinanceStorage.Store.prototype.commit=async()=>{throw new DOMException('full','QuotaExceededError')};await w.saveEntry();const s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,1);assert.equal(w.document.getElementById('entryModal').style.display,'flex');assert.equal(w.document.getElementById('entryAmount').value,'50');assert.match(w.lastAlert,/საცავი სავსეა/);close();});
 test('GEL reminders create GEL expenses once; status reset keeps ledger',async()=>{const {w,close}=await boot([sample()]);w.openReminderEditor();for(const [id,val]of [['reminderName','GEL bill'],['reminderDay','1'],['reminderAmount','30'],['reminderCurrency','GEL']])w.document.getElementById(id).value=val;await w.saveReminderEditor();let s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);const id=s.reminders[0].id;await w.markReminderPaid(id);await w.markReminderPaid(id);s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);assert.equal(s.data[1].type,'georgia_expense');await w.togglePaid(id);s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,2);assert.equal(Object.keys(s.reminderPaid).length,0);close();});

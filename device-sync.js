@@ -275,9 +275,15 @@ async function sendSync(backup,head,local=backup){
 }
 
 function updateDeviceSyncControls(){
+ const configured=!!(safeGet(CLOUD_KEY)&&safeGet(CLOUD_KEY+'_token'));
+ const gate=$('gateCloudStatus');
+ if(gate){
+  gate.textContent=cloudBusy?'ქლაუდის ასლი მოწმდება…':configured?syncStatus||'შეგიძლია შეამოწმო ქლაუდში შენახული ასლი.':'ქლაუდიდან აღსადგენად დააკავშირე არსებული ანგარიში ან შემოიტანე JSON ასლი.';
+  $('gateCloudRestore').disabled=cloudBusy;
+  $('gateStartEmpty').hidden=configured;
+ }
  const note=$('deviceSyncStatus');
  if(!note)return;
- const configured=!!safeGet(CLOUD_KEY+'_token');
  note.textContent=cloudBusy?'მოწმდება…':syncStatus||(configured?
   'აქ შეგიძლია მეორე ტელეფონის დამატება.':'ძველ ტელეფონზე შექმენი კოდი და აქ შეიყვანე.');
  $('syncNowButton').disabled=cloudBusy||!configured;

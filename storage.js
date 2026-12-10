@@ -23,19 +23,46 @@ async function unpack(e){if(!e||e.format!=='finance-v7'||!Number.isSafeInteger(e
 function request(r){return new Promise((res,rej)=>{r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});}
 function done(tx){return new Promise((res,rej)=>{tx.oncomplete=res;tx.onerror=()=>rej(tx.error||Error('შენახვის შეცდომა'));tx.onabort=()=>rej(tx.error||Error('შენახვა შეწყდა'));});}
 class Store{
- constructor({indexedDB:factory=root.indexedDB,localStorage:local=root.localStorage,name=DB}={}){this.factory=factory;this.local=local;this.name=name;this.current=null;this.mirrorWarning='';}
+ constructor({indexedDB:factory=root.indexedDB,localStorage:local=root.localStorage,name=DB}={}){this.factory=factory;this.local=local;this.name=name;this.current=null;this.recovery=null;this.mirrorWarning='';}
  async open(){const r=this.factory.open(this.name,1);r.onupgradeneeded=()=>{r.result.createObjectStore('current');r.result.createObjectStore('history',{keyPath:'backupId'});};this.db=await new Promise((res,rej)=>{r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);r.onblocked=()=>rej(Error('დახურე აპის სხვა ფანჯრები და სცადე ხელახლა'));});this.db.onversionchange=()=>this.db.close();}
  async read(){const tx=this.db.transaction('current','readonly');return request(tx.objectStore('current').get('state'));}
- async start(){await this.open();let primary=await this.read(),mirror=null;try{const raw=this.local.getItem(KEY);if(raw){mirror=JSON.parse(raw);await unpack(mirror);}}catch(e){this.mirrorWarning='მეორე ადგილობრივი ასლი მიუწვდომელია ან დაზიანებულია';}
+ async start(){await this.open();const primary=await this.read();let mirror=null;try{const raw=this.local.getItem(KEY);if(raw){mirror=JSON.parse(raw);await unpack(mirror);}}catch(e){this.mirrorWarning='მეორე ადგილობრივი ასლი მიუწვდომელია ან დაზიანებულია';}
  if(primary){await unpack(primary);if(mirror&&mirror.revision>primary.revision)throw Error('ასლების ვერსიები განსხვავდება. ჯერ გაიტანე ორივე ასლი და შეამოწმე.');this.current=primary;this.writeMirror(primary);return unpack(primary);}
- if(mirror)throw Error('ძირითადი საცავი ცარიელია. მეორე ასლი ხელმისაწვდომია ექსპორტისთვის; ავტომატური ჩანაცვლება შეჩერებულია.');return null;}
+ const history=await this.history();
+ if(!mirror&&!history.length&&!this.mirrorWarning)return null;
+ const candidates=mirror?[mirror,...history]:history;
+ const latest=candidates.reduce((revision,e)=>Math.max(revision,e.revision),0);
+ const copies=candidates.filter(e=>e.revision===latest);
+ const candidate=copies[0];
+ if(!this.mirrorWarning&&candidate&&typeof candidate.backupId==='string'&&candidate.backupId&&copies.every(e=>e.backupId===candidate.backupId&&e.payload===candidate.payload&&e.sha256===candidate.sha256)){
+  try{const state=await unpack(candidate);this.recovery={envelope:candidate,count:state.data.length};}catch{}
+ }
+ throw Error(this.recovery?'ძირითადი საცავი ცარიელია. ამ ტელეფონში სარეზერვო ასლი მოიძებნა.':'ძირითადი საცავი ცარიელია. თავდაპირველად გაიტანე არსებული ასლები შესამოწმებლად.');}
+ async restoreLocal(){
+  if(!this.recovery)throw Error('დადასტურებული ადგილობრივი ასლი ვერ მოიძებნა.');
+  const {envelope}=this.recovery,state=await unpack(envelope);
+  const tx=this.writeTransaction(),finished=done(tx),current=tx.objectStore('current'),history=tx.objectStore('history');
+  const live=current.get('state');
+  let conflict=false;
+  live.onsuccess=()=>{
+   if(live.result!==undefined){conflict=true;tx.abort();return;}
+   current.add(envelope,'state');
+   history.put(envelope);
+  };
+  try{await finished;}catch(err){if(conflict)throw Error('სხვა ფანჯარაში მონაცემები უკვე აღდგა. განაახლე გვერდი.');throw err;}
+  this.current=envelope;
+  this.recovery=null;
+  this.writeMirror(envelope);
+  return state;
+ }
  writeMirror(e){try{this.local.setItem(KEY,JSON.stringify(e));if(this.local.getItem(KEY)!==JSON.stringify(e))throw Error();this.mirrorWarning='';}catch(err){this.mirrorWarning='შენახულია ძირითად საცავში; მეორე ასლი ვერ შეიქმნა — ჩამოტვირთე Backup';}}
+ writeTransaction(){try{return this.db.transaction(['current','history'],'readwrite',{durability:'strict'});}catch(err){if(err.name!=='TypeError')throw err;return this.db.transaction(['current','history'],'readwrite');}}
  async commit(state,reason='edit',syncBase){
  const expected=this.current?.revision||0, e=await pack(clone(state),expected+1,reason);
  const inherited=this.current?.syncBase;
  if(syncBase)e.syncBase={...syncBase,revision:e.revision};
  else if(inherited)e.syncBase=inherited;
- let tx;try{tx=this.db.transaction(['current','history'],'readwrite',{durability:'strict'});}catch(err){if(err.name!=='TypeError')throw err;tx=this.db.transaction(['current','history'],'readwrite');}const finished=done(tx),cur=tx.objectStore('current'),hist=tx.objectStore('history');let conflict=false;
+ const tx=this.writeTransaction(),finished=done(tx),cur=tx.objectStore('current'),hist=tx.objectStore('history');let conflict=false;
  const r=cur.get('state');r.onsuccess=()=>{if((r.result?.revision||0)!==expected||r.result?.backupId!==this.current?.backupId){conflict=true;tx.abort();return;}cur.put(e,'state');hist.put(e);};
  try{await finished;}catch(err){if(conflict)throw Error('სხვა ფანჯარაში შეიცვალა მონაცემები. ეს ცვლილება არ შენახულა. გაიტანე ასლი და განაახლე გვერდი.');throw err;}
  this.current=e;this.writeMirror(e);return clone(state);

@@ -8,7 +8,22 @@ test('stale tab cannot overwrite newer save',async()=>{const a=fresh();await a.s
 test('mirror quota failure does not claim redundant copy, primary durable',async()=>{const s=fresh();await s.start();s.local.setItem=()=>{throw new DOMException('full','QuotaExceededError')};await s.commit(state());assert.match(s.mirrorWarning,/ვერ შეიქმნა/);assert.equal((await s.read()).revision,1);s.db.close();});
 test('transaction abort leaves primary, mirror and history unchanged',async()=>{const s=fresh();await s.start();await s.commit(state());const before=await s.read(),mirror=s.local.getItem(F.KEY);const original=s.db.transaction.bind(s.db);s.db.transaction=(...a)=>{const t=original(...a);if(a[1]==='readwrite')queueMicrotask(()=>t.abort());return t;};await assert.rejects(s.commit(state()));assert.deepEqual(await s.read(),before);assert.equal(s.local.getItem(F.KEY),mirror);assert.equal((await s.history()).length,1);s.db.close();});
 test('checksum detects tampering and refuses silently using mirror',async()=>{const s=fresh();await s.start();await s.commit(state());const e=await s.read();e.payload=e.payload.replace('100','999');const tx=s.db.transaction('current','readwrite');tx.objectStore('current').put(e,'state');await new Promise(r=>tx.oncomplete=r);const b=new F.Store({indexedDB,localStorage:s.local,name:s.name});await assert.rejects(b.start(),/მთლიანობა/);s.db.close();b.db.close();});
-test('mirror-only state blocks automatic reset',async()=>{const s=fresh();s.local.setItem(F.KEY,JSON.stringify(await F.pack(state(),2,'test')));await assert.rejects(s.start(),/ძირითადი საცავი ცარიელია/);assert.equal(await s.read(),undefined);s.db.close();});
+test('mirror-only state waits for confirmation and restores the same revision',async()=>{const s=fresh(),envelope=await F.pack(state(),2,'test');s.local.setItem(F.KEY,JSON.stringify(envelope));await assert.rejects(s.start(),/სარეზერვო ასლი მოიძებნა/);assert.equal(await s.read(),undefined);assert.deepEqual(await s.restoreLocal(),state());assert.deepEqual(await s.read(),envelope);assert.deepEqual(await s.history(),[envelope]);s.db.close();});
+test('a missing primary and mirror can recover from history without overwriting another tab',async()=>{
+ const a=fresh();await a.start();await a.commit(state());
+ const expected=state();expected.data.push(entry());await a.commit(expected);
+ const tx=a.db.transaction('current','readwrite');tx.objectStore('current').delete('state');await new Promise(resolve=>tx.oncomplete=resolve);
+ const options={indexedDB,localStorage:local(),name:a.name};
+ const b=new F.Store(options),c=new F.Store(options);
+ await assert.rejects(b.start(),/სარეზერვო ასლი მოიძებნა/);
+ await assert.rejects(c.start(),/სარეზერვო ასლი მოიძებნა/);
+ assert.equal(b.recovery.count,1);
+ assert.deepEqual(await b.restoreLocal(),expected);
+ expected.data.push(entry('after-recovery'));await b.commit(expected);
+ await assert.rejects(c.restoreLocal(),/სხვა ფანჯარაში/);
+ assert.deepEqual(await F.unpack(await b.read()),expected);
+ for(const s of [a,b,c])s.db.close();
+});
 test('invalid historical dates preserved, duplicate IDs and executable IDs rejected',()=>{const s=state();s.data=[entry('legacy','debit_expense',50,'2026-02-31')];assert.equal(F.validate(s).data.length,1);assert.equal(F.validDate(s.data[0].date),false);s.data.push({...s.data[0]});assert.throws(()=>F.validate(s),/ID/);s.data=[entry("a');alert(1);//")];assert.throws(()=>F.validate(s),/ID/);});
 test('balances use cents, cutoff and today; credit repayment is not a purchase',()=>{const s=state();s.data=[entry('i','income',.1),entry('j','income',.2),entry('f','income',1000,'2030-01-01'),entry('old','income',900,'2026-01-01'),entry('bad','income',800,'2026-02-31'),entry('p','credit_payment',10),{...entry('t','transfer_georgia',20),gelAmount:50},entry('g','georgia_expense',30)];assert.deepEqual(F.balances(s,'2026-11-06'),{debit:70.3,credit:10,georgia:320});});
 test('import validation rejects NaN, missing base and bad currencies',()=>{const s=state();s.data=[entry('a','income',NaN)];assert.throws(()=>F.validate(s));s.data=[];s.base=null;assert.throws(()=>F.validate(s));});

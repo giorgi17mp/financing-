@@ -11,13 +11,42 @@ function errorMessage(e){return e?.name==='QuotaExceededError'?'საცავ�
 function fail(e){const msg=errorMessage(e);$('storageBanner').className='storageBanner error';$('storageBanner').textContent=msg;alert(msg);}
 async function mutate(reason,fn){if(!ready||!committed){alert('საცავი ჯერ მზად არ არის. გამოიყენე შემოწმება / ექსპორტი.');return false;}if(saving)return false;saving=true;document.querySelectorAll('button.save').forEach(b=>b.disabled=true);try{const next=F.clone(committed);fn(next);F.validate(next);const result=await store.commit(next,reason);adopt(result);try{render();}catch(uiError){console.error('Finance render failed',uiError);$('storageBanner').textContent='მონაცემები შენახულია. ეკრანის განახლება ვერ შესრულდა — განაახლე გვერდი.';}toast('შენახულია ✓');void store.prune().catch(()=>{});backupRetryAt=0;queueDeviceSync();return true;}catch(e){fail(e);return false;}finally{saving=false;document.querySelectorAll('button.save').forEach(b=>b.disabled=false);}}
 async function initialize(){
- try{store=new F.Store();let state=await store.start();if(!state){const raw=localStorage.getItem(DATA_KEY);if(raw!==null){const parse=(k,def)=>{const v=localStorage.getItem(k);return v===null?def:JSON.parse(v);};state={data:JSON.parse(raw),reminders:parse(REM_KEY,defaultReminders()),reminderPaid:parse(PAID_KEY,{}),settings:{creditLimit:4300,creditTarget:30,...parse(SETTINGS_KEY,{})},base:{...BASE_SNAPSHOT},trash:[]};F.validate(state);await store.commit(state,'migration');}else{showGate('დააკავშირე ძველი ტელეფონი ან შემოიტანე სარეზერვო ასლი.',false);void syncCloud();return;}}
+ try{store=new F.Store();let state=await store.start();if(!state){const raw=localStorage.getItem(DATA_KEY);if(raw!==null){const parse=(k,def)=>{const v=localStorage.getItem(k);return v===null?def:JSON.parse(v);};state={data:JSON.parse(raw),reminders:parse(REM_KEY,defaultReminders()),reminderPaid:parse(PAID_KEY,{}),settings:{creditLimit:4300,creditTarget:30,...parse(SETTINGS_KEY,{})},base:{...BASE_SNAPSHOT},trash:[]};F.validate(state);await store.commit(state,'migration');}else{showGate('ამ ბრაუზერში Finance-ის ჩანაწერები ვერ მოიძებნა. აღადგინე ქლაუდიდან ან სხვა ტელეფონის ასლიდან.',false);void syncCloud();return;}}
  if(!state.settings.reminderTrackingStart){state.settings.reminderTrackingStart=todayStr().slice(0,7);await store.commit(state,'reminder-tracking');}adopt(state);ready=true;$('setupGate').hidden=true;render();void syncCloud();
  }catch(e){showGate(errorMessage(e),true);}
 }
-function showGate(message,broken){ready=false;initialSyncAllowed=!broken;for(const id of ['mainDebit','mainCredit','mainGeorgia'])$(id).textContent='—';$('storageBanner').className='storageBanner warn';$('storageBanner').textContent='ჩაწერა შეჩერებულია — მონაცემების დასაცავად';$('setupGate').hidden=false;$('setupGate').innerHTML='<h3>საცავის შემოწმება</h3><p>'+esc(message)+'</p><div class="inlineButtons"><button class="pill" onclick="exportRescue()">არსებული ასლების ექსპორტი</button><button class="pill" onclick="location.reload()">ხელახლა შემოწმება</button>'+(!broken?'<button class="save" onclick="openSyncJoin()">ძველი ტელეფონის დაკავშირება</button><button class="pill" onclick="document.getElementById(\'backupFile\').click()">JSON შემოტანა</button><button class="pill" onclick="startEmpty()">ცარიელი ისტორიით დაწყება</button>':'')+'</div>';
+function showGate(message,broken){
+ ready=false;initialSyncAllowed=!broken;
+ for(const id of ['mainDebit','mainCredit','mainGeorgia'])$(id).textContent='—';
+ $('storageBanner').className='storageBanner warn';
+ $('storageBanner').textContent='ჩაწერა შეჩერებულია — მონაცემების დასაცავად';
+ const local=store?.recovery;
+ const gate=$('setupGate');
+ gate.hidden=false;
+ gate.innerHTML=`<h3>საცავის შემოწმება</h3><p>${esc(message)}</p><div class="inlineButtons">
+  ${local?`<button class="pill" onclick="recoverLocal()">ადგილობრივი ასლის აღდგენა · ${local.count} ჩანაწერი</button>`:''}
+  ${!broken?`<button id="gateCloudRestore" class="pill" onclick="restoreCloudFromGate()">ქლაუდიდან აღდგენა</button>
+  <button class="pill" onclick="document.getElementById('backupFile').click()">JSON შემოტანა</button>
+  <button class="pill" onclick="openSyncJoin()">სხვა ტელეფონის დაკავშირება</button>`:''}
+  <button class="pill" onclick="location.reload()">ხელახლა შემოწმება</button>
+  <button class="pill" onclick="exportRescue()">არსებული ასლების ექსპორტი</button></div>
+  ${!broken?`<p class="hint" id="gateCloudStatus" role="status"></p>
+  <details id="gateStartEmpty"><summary>პირველი გამოყენება</summary><button class="pill" onclick="startEmpty()">ცარიელი ისტორიით დაწყება</button></details>`:''}`;
+ updateDeviceSyncControls();
 }
-async function startEmpty(){if(!confirm('ეს ბრაუზერის საცავი ცარიელია. გინდა ცარიელი ისტორიით დაწყება? საწყის ბალანსებს შემდეგ მიუთითებ.'))return;try{const s=blankState();await store.commit(s,'initialize');adopt(s);ready=true;$('setupGate').hidden=true;render();openReconcile();}catch(e){fail(e);}}
+async function recoverLocal(){
+ if(ready||saving||!store?.recovery||!confirm('ამ ტელეფონში ნაპოვნი ასლი აღვადგინოთ?'))return;
+ saving=true;
+ try{const state=await store.restoreLocal();adopt(state);ready=true;$('setupGate').hidden=true;render();queueDeviceSync();}
+ catch(e){fail(e);}finally{saving=false;}
+}
+function restoreCloudFromGate(){
+ if(safeGet(CLOUD_KEY)&&safeGet(CLOUD_KEY+'_token'))return syncCloud(true);
+ openSettings();
+ $('cloudUrl').closest('details').open=true;
+ $('cloudUrl').scrollIntoView?.({block:'center'});
+}
+async function startEmpty(){if(ready||saving||!initialSyncAllowed||$('gateStartEmpty').hidden||!confirm('ეს ბრაუზერის საცავი ცარიელია. გინდა ცარიელი ისტორიით დაწყება? საწყის ბალანსებს შემდეგ მიუთითებ.'))return;try{const s=blankState();await store.commit(s,'initialize');adopt(s);ready=true;$('setupGate').hidden=true;render();openReconcile();}catch(e){fail(e);}}
 function currentBalances(){return committed?F.balances(committed,todayStr()):{debit:0,credit:0,georgia:0};}
 function render(){renderBalances();renderHomeReminders();renderReminderFeature();renderPayShortcut();renderCalendar();renderList();renderOverview();renderHomeExperience();updateBackupStatus();if($('reminderManagerModal').style.display==='flex')renderReminderManager();}
 function positive(v){const n=Number(v);if(!Number.isFinite(n)||n<=0||n>1e10||Math.abs(n*100-Math.round(n*100))>.0001)throw Error('მიუთითე დადებითი თანხა, მაქსიმუმ 2 ათწილადით.');return n;}
@@ -60,7 +89,33 @@ function downloadText(text,name,type='application/json'){const blob=new Blob([te
 function downloadBackup(){if(!store?.current)return exportRescue();downloadText(JSON.stringify(store.current,null,2),'finance-'+todayStr()+'-r'+store.current.revision+'.json');try{localStorage.setItem('finance_v7_exported',new Date().toISOString());}catch{}toast('ფაილის ჩამოტვირთვა მოთხოვნილია — შეამოწმე Downloads');updateBackupStatus();}
 async function exportRescue(){const raw={format:'finance-rescue-raw',at:new Date().toISOString(),local:{}};for(const k of [DATA_KEY,REM_KEY,PAID_KEY,SETTINGS_KEY,BACKUP_KEY,F.KEY]){try{raw.local[k]=localStorage.getItem(k);}catch(e){raw.local[k]='UNREADABLE';}}try{raw.primary=await store?.read();raw.history=await store?.history();}catch{}downloadText(JSON.stringify(raw,null,2),'finance-diagnostic-copies-'+todayStr()+'.json');}
 function exportCSV(){const quote=v=>'"'+String(v??'').replace(/^[=+@\-\t\r]/,"'$&").replace(/"/g,'""')+'"',rows=[['id','date','type','category','amount','currency','received_GEL','description','source'],...filteredRows().map(e=>[e.id,e.date,e.type,e.category,e.amount,e.type.startsWith('georgia_')?'GEL':'USD',e.gelAmount||0,e.desc,e.source])];downloadText('\ufeff'+rows.map(r=>r.map(quote).join(',')).join('\r\n'),'finance-filtered-'+todayStr()+'.csv','text/csv;charset=utf-8');}
-async function restoreBackup(ev){const f=ev.target.files?.[0];ev.target.value='';if(!f)return;try{if(f.size>30*1024*1024)throw Error('ფაილი მეტისმეტად დიდია (მაქსიმუმ 30 MB)');const x=JSON.parse(await f.text());let s,legacy=false;if(x.format==='finance-v7')s=await F.unpack(x);else{legacy=true;s={...x,base:x.base||committed?.base||{...BASE_SNAPSHOT},trash:x.trash||[]};F.validate(s);}importCandidate=F.clone(s);const invalid=s.data.filter(e=>!F.validDate(e.date)).length,existing=new Map((committed?.data||[]).map(e=>[e.id,JSON.stringify(e)])),conflicts=s.data.filter(e=>existing.has(e.id)&&existing.get(e.id)!==JSON.stringify(e)).length;tool('ასლის შემოტანის შემოწმება','<p><b>'+s.data.length+'</b> ჩანაწერი • '+s.reminders.length+' რემაინდერი</p><p>'+invalid+' არასწორი კალენდარული თარიღი • '+conflicts+' განსხვავებული ჩანაწერი იგივე ID-ით</p>'+(legacy?'<p class="pendingNote">ძველი ფორმატი: საკონტროლო ჯამი არ აქვს. თუ ფაილში საწყისი ბალანსი არ იყო, გამოიყენება '+esc(s.base.as_of)+' დღის საწყისი ბალანსი. შემოტანის შემდეგ გადაამოწმე.</p>':'<p>ფაილის SHA-256 მთლიანობა დადასტურებულია.</p>')+'<p class="hint">გაერთიანება დაამატებს მხოლოდ ახალ ID-ებს; იგივე ID-ზე არსებული ჩანაწერი დარჩება. რემაინდერები და პარამეტრები გაერთიანებისას უცვლელია. სრული ჩანაცვლება შეცვლის მიმდინარე მდგომარეობას და შეინარჩუნებს წინა ვერსიას.</p><div class="actions">'+(committed?'<button class="cancel" onclick="applyImport(false)">მხოლოდ ახალი ჩანაწერების დამატება</button>':'')+'<button class="save" onclick="applyImport(true)">სრული ასლის შემოტანა</button></div>');}catch(e){fail(e);}}
+async function restoreBackup(ev){
+ const file=ev.target.files?.[0];
+ ev.target.value='';
+ if(!file)return;
+ try{
+  if(file.size>30*1024*1024)throw Error('ფაილი მეტისმეტად დიდია (მაქსიმუმ 30 MB)');
+  const snapshot=JSON.parse(await file.text());
+  const legacy=snapshot.format!=='finance-v7';
+  const state=legacy
+   ?F.validate({...snapshot,base:snapshot.base||committed?.base||{...BASE_SNAPSHOT},trash:snapshot.trash||[]})
+   :await F.unpack(snapshot);
+  importCandidate=F.clone(state);
+  const validEntries=state.data.filter(entry=>F.validDate(entry.date));
+  const newest=validEntries.reduce((latest,entry)=>entry.date>latest?entry.date:latest,'');
+  const invalid=state.data.length-validEntries.length;
+  const existing=new Map((committed?.data||[]).map(entry=>[entry.id,JSON.stringify(entry)]));
+  const conflicts=state.data.filter(entry=>existing.has(entry.id)&&existing.get(entry.id)!==JSON.stringify(entry)).length;
+  tool('ასლის შემოტანის შემოწმება',
+   '<p><b>'+state.data.length+'</b> ჩანაწერი • '+state.reminders.length+' რემაინდერი</p>'+
+   (newest?'<p>უახლესი ჩანაწერის თარიღი · '+esc(newest)+'</p>':'')+
+   '<p>'+invalid+' არასწორი კალენდარული თარიღი • '+conflicts+' განსხვავებული ჩანაწერი იგივე ID-ით</p>'+
+   (legacy?'<p class="pendingNote">ძველი ფორმატი: საკონტროლო ჯამი არ აქვს. თუ ფაილში საწყისი ბალანსი არ იყო, გამოიყენება '+esc(state.base.as_of)+' დღის საწყისი ბალანსი. შემოტანის შემდეგ გადაამოწმე.</p>':'<p>ფაილის SHA-256 მთლიანობა დადასტურებულია.</p>')+
+   '<p class="hint">გაერთიანება დაამატებს მხოლოდ ახალ ID-ებს; იგივე ID-ზე არსებული ჩანაწერი დარჩება. რემაინდერები და პარამეტრები გაერთიანებისას უცვლელია. სრული ჩანაცვლება შეცვლის მიმდინარე მდგომარეობას და შეინარჩუნებს წინა ვერსიას.</p>'+
+   '<div class="actions">'+(committed?'<button class="cancel" onclick="applyImport(false)">მხოლოდ ახალი ჩანაწერების დამატება</button>':'')+
+   '<button class="save" onclick="applyImport(true)">სრული ასლის შემოტანა</button></div>');
+ }catch(e){fail(e);}
+}
 async function applyImport(replace){if(!importCandidate||saving)return;if(replace&&!confirm('ამ ასლით ჩანაცვლდეს მიმდინარე მდგომარეობა? არსებული ვერსია ისტორიაში დარჩება.'))return;const candidate=F.clone(importCandidate);let ok=false;if(!committed){try{saving=true;await store.commit(candidate,'import');adopt(candidate);ready=true;$('setupGate').hidden=true;render();ok=true;}catch(e){fail(e);}finally{saving=false;}}else ok=await mutate('import',s=>{if(replace){for(const k of Object.keys(s))delete s[k];Object.assign(s,candidate);}else{const ids=new Set(s.data.map(e=>e.id));for(const e of candidate.data)if(!ids.has(e.id)){s.data.push(e);ids.add(e.id);}}});if(ok){importCandidate=null;closeModal('toolsModal');void syncCloud();}}
 let versionRows=[];
 async function openVersions(){if(!store?.db)return;try{versionRows=await store.history();tool('შენახული ვერსიები','<p class="hint">ინახება ბოლო 80 ცვლილება, 60 დღის საკონტროლო ასლები და შემოტანის/ბალანსის ცვლილების ვერსიები. დაბრუნებაც ახალი ვერსიაა.</p>'+versionRows.map((e,i)=>'<div class="toolRow"><b>ვერსია '+e.revision+'</b> • '+esc(new Date(e.at).toLocaleString('ka-GE'))+'<div class="meta">'+esc(e.reason)+'</div><div class="inlineButtons"><button class="pill" onclick="exportVersion('+i+')">ჩამოტვირთვა</button>'+(e.backupId!==store.current?.backupId?'<button class="pill" onclick="restoreVersion('+i+')">ამ ვერსიაზე დაბრუნება</button>':'<span class="meta">მიმდინარე</span>')+'</div></div>').join(''));}catch(e){fail(e);}}
