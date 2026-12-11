@@ -316,9 +316,42 @@ test('new phone restores the cloud ledger then both devices sync offline edits a
  assert.equal(phone.document.getElementById('syncReviewButton').hidden,false);
  phone.reviewDeviceSync();
  phone.document.getElementById('syncChoice0').value='local';
+ // The other phone edits again while the decision is visible.
+ const beforeDecision=envelope(phone).backupId;
+ await old.mutate('entry',s=>s.data.find(x=>x.id==='test-1').amount=35);
+ await old.syncCloud(true);
+ await phone.applySyncReview();
+ assert.equal(envelope(phone).backupId,beforeDecision,'stale choice must not create a local version');
+ assert.equal(phone.document.getElementById('syncChoice0').value,'');
+ phone.document.getElementById('syncChoice0').value='local';
  await phone.applySyncReview();
  await old.syncCloud(true);
  assert.equal(ledger(old).data.find(x=>x.id==='test-1').amount,25);
  assert.deepEqual(ledger(old),ledger(phone));
  assert.match(old.document.getElementById('storageBanner').textContent,/3\/3/);
+});
+
+test('failed Drive verification cannot advance sync ancestry',async()=>{
+ const {w}=await boot([sample()]);
+ const key='finance_device_sync_ack', e=JSON.parse(w.localStorage.getItem('finance_v7_mirror'));
+ w.localStorage.setItem(key,'previous');
+ assert.throws(()=>w.acknowledgeSync(e,e,{google:{verified:false}}));
+ assert.equal(w.localStorage.getItem(key),'previous');
+});
+test('invalid Drive head with missing hashes is never trusted',async()=>{
+ const {w}=await boot([sample()]);
+ assert.throws(()=>w.verifiedSyncHead({deviceSync:1,enabled:true,head:{},destinations:{google:{verified:true}}}));
+});
+test('resize across cover, phone and unfolded widths preserves edits and ledger',async()=>{
+ const {w}=await boot([sample()]);
+ const original=w.localStorage.getItem('finance_v7_mirror');
+ w.openSettings();
+ const input=w.document.getElementById('creditLimitInput');
+ input.value='7500';
+ for(const width of [344,360,412,768,900,344]){
+  w.innerWidth=width;
+  w.dispatchEvent(new w.Event('resize'));
+  assert.equal(w.document.getElementById('creditLimitInput').value,'7500');
+  assert.equal(w.localStorage.getItem('finance_v7_mirror'),original);
+ }
 });
