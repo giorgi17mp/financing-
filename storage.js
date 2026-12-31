@@ -3,7 +3,9 @@
 'use strict';
 const KEY='finance_v7_mirror', DB='finance-durable-v7';
 const clone=x=>JSON.parse(JSON.stringify(x));
-const TYPES=['income','debit_expense','credit_expense','transfer_georgia','georgia_expense','georgia_income','credit_payment'];
+const DEPOSIT_TRANSFERS=['georgia_deposit_add','georgia_deposit_return'];
+const TYPES=['income','debit_expense','credit_expense','transfer_georgia','georgia_expense','georgia_income','credit_payment',...DEPOSIT_TRANSFERS];
+const isDepositTransfer=type=>DEPOSIT_TRANSFERS.includes(type);
 function validDate(s){if(!/^\d{4}-\d{2}-\d{2}$/.test(s||''))return false;const d=new Date(s+'T12:00:00Z');return Number.isFinite(+d)&&d.toISOString().slice(0,10)===s;}
 const cents=n=>Math.round(Number(n)*100);
 function validate(s){
@@ -13,6 +15,8 @@ function validate(s){
  if(s.settings.notifications){const n=s.settings.notifications;if(typeof n.enabled!=='boolean'||!Array.isArray(n.leadDays)||n.leadDays.some(d=>!Number.isInteger(d)||d<0||d>31)||!Number.isInteger(n.hour)||n.hour<0||n.hour>23||!['America/New_York','Asia/Tbilisi'].includes(n.timezone))throw Error('არასწორი შეტყობინებების პარამეტრები');}
  if(!(s.settings.creditLimit>0)||!Number.isFinite(s.settings.creditLimit)||!Number.isFinite(s.settings.creditTarget)||s.settings.creditTarget<0||s.settings.creditTarget>100)throw Error('არასწორი ლიმიტი / სამიზნე');
  if(!s.base||!validDate(s.base.as_of)||!['debit','credit','georgia'].every(k=>typeof s.base[k]==='number'&&Number.isFinite(s.base[k])))throw Error('საწყისი ბალანსი აკლია');
+ if(s.base.deposit!==undefined&&(!Number.isFinite(s.base.deposit)||s.base.deposit<0||s.base.deposit>1e10))
+  throw Error('ანაბრის საწყისი ბალანსი არასწორია');
  if(s.settings.budgets&&Object.values(s.settings.budgets).some(n=>typeof n!=='number'||!Number.isFinite(n)||n<0))throw Error('არასწორი ბიუჯეტი');
  if(s.trash?.length){const copy={...s,trash:[],data:s.trash.map(r=>r.entry)};validate(copy);}
  if(s.trash&&!Array.isArray(s.trash))throw Error('არასწორი სანაგვე');return s;
@@ -79,7 +83,25 @@ class Store{
  const tx=this.db.transaction('history','readwrite'),finished=done(tx);for(const e of rows)if(!keep.has(e.backupId))tx.objectStore('history').delete(e.backupId);await finished;
  }
 }
-function balances(s,today){const b={debit:cents(s.base.debit),credit:cents(s.base.credit),georgia:cents(s.base.georgia)};for(const e of s.data){if(!validDate(e.date)||e.date<=s.base.as_of||e.date>today)continue;const a=cents(e.amount);if(e.type==='income')b.debit+=a;if(['debit_expense','transfer_georgia','credit_payment'].includes(e.type))b.debit-=a;if(e.type==='credit_expense')b.credit+=a;if(e.type==='credit_payment')b.credit-=a;if(e.type==='transfer_georgia')b.georgia+=cents(e.gelAmount||0);if(e.type==='georgia_expense')b.georgia-=a;if(e.type==='georgia_income')b.georgia+=a;}return Object.fromEntries(Object.entries(b).map(([k,v])=>[k,v/100]));}
-root.FinanceStorage={Store,validate,pack,unpack,validDate,balances,cents,clone,needsSyncReview,KEY};
+function balances(s,today){
+ const b={debit:cents(s.base.debit),credit:cents(s.base.credit),georgia:cents(s.base.georgia),deposit:cents(s.base.deposit??0)};
+ for(const e of s.data){
+  if(!validDate(e.date)||e.date<=s.base.as_of||e.date>today)continue;
+  const amount=cents(e.amount);
+  switch(e.type){
+   case 'income':b.debit+=amount;break;
+   case 'debit_expense':b.debit-=amount;break;
+   case 'credit_expense':b.credit+=amount;break;
+   case 'credit_payment':b.debit-=amount;b.credit-=amount;break;
+   case 'transfer_georgia':b.debit-=amount;b.georgia+=cents(e.gelAmount||0);break;
+   case 'georgia_expense':b.georgia-=amount;break;
+   case 'georgia_income':b.georgia+=amount;break;
+   case 'georgia_deposit_add':b.georgia-=amount;b.deposit+=amount;break;
+   case 'georgia_deposit_return':b.deposit-=amount;b.georgia+=amount;break;
+  }
+ }
+ return Object.fromEntries(Object.entries(b).map(([account,amount])=>[account,amount/100]));
+}
+root.FinanceStorage={Store,validate,pack,unpack,validDate,balances,cents,clone,needsSyncReview,isDepositTransfer,KEY};
 if(typeof module!=='undefined')module.exports=root.FinanceStorage;
 })(globalThis);

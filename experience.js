@@ -3,10 +3,36 @@
 const R=FinanceReminder;
 let activePage='home',reminderPeriod=todayStr().slice(0,7),reminderView='pending',backupRetryAt=0,backupFailures=0;
 function showPage(page){activePage=page;for(const name of ['home','history','reports'])$(name+'Page').hidden=name!==page;document.querySelectorAll('[data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===page));if(page==='history')renderList();if(page==='reports')renderOverview();window.scrollTo({top:0,behavior:'smooth'});}
-function openAccountEntry(account){openEntry();$('entryType').value=account==='debit'?'debit_expense':account==='credit'?'credit_expense':'georgia_expense';typeChanged();$('entryTitle').textContent=account==='debit'?'დებიტი · ახალი ხარჯი':account==='credit'?'საკრედიტო · ახალი ხარჯი':'საქართველო · ახალი ჩანაწერი';if(account==='georgia'){const picker=document.createElement('div');picker.className='entrySwitch';picker.id='accountSwitch';picker.innerHTML='<button class="active" onclick="setGeorgiaType(\'georgia_expense\',this)">ხარჯი ₾</button><button onclick="setGeorgiaType(\'georgia_income\',this)">ჩარიცხვა ₾</button>'; $('entryTitle').after(picker);}setTimeout(()=>$('entryAmount').focus(),100);}
+function openAccountEntry(account){
+ openEntry();
+ const titles={debit:'დებიტი · ახალი ხარჯი',credit:'საკრედიტო · ახალი ხარჯი',georgia:'საქართველო · ახალი ჩანაწერი',deposit:'ანაბარი · თანხის მოძრაობა'};
+ const defaults={debit:'debit_expense',credit:'credit_expense',georgia:'georgia_expense',deposit:'georgia_deposit_add'};
+ const switches={
+  georgia:[['georgia_expense','ხარჯი'],['georgia_income','ჩარიცხვა'],['georgia_deposit_add','ანაბარზე']],
+  deposit:[['georgia_deposit_add','ანაბარზე გადატანა'],['georgia_deposit_return','ანაბრიდან დაბრუნება']]
+ };
+ $('entryTitle').textContent=titles[account];
+ if(switches[account]){
+  const picker=document.createElement('div');
+  picker.className='entrySwitch';
+  picker.id='accountSwitch';
+  for(const [type,label] of switches[account]){
+   const button=document.createElement('button');
+   button.type='button';
+   button.dataset.entryType=type;
+   button.textContent=label;
+   button.onclick=()=>setGeorgiaType(type);
+   picker.append(button);
+  }
+  $('entryTitle').after(picker);
+ }
+ $('entryType').value=defaults[account];
+ typeChanged();
+ setTimeout(()=>$('entryAmount').focus(),100);
+}
 const originalOpenEntry=openEntry;
 openEntry=function(id=null){$('accountSwitch')?.remove();originalOpenEntry(id);};
-function setGeorgiaType(type,el){$('entryType').value=type;typeChanged();$('accountSwitch').querySelectorAll('button').forEach(b=>b.classList.toggle('active',b===el));$('entryAmount').focus();}
+function setGeorgiaType(type){$('entryType').value=type;typeChanged();$('entryAmount').focus();}
 function creditViewModel(){return R.credit(currentBalances().credit,settings.creditLimit,settings.creditTarget);}
 function renderReminderFeature(){if(!committed)return;const i=R.openItems(committed,todayStr())[0];$('remFeatureNext').textContent=i?dueLabel(i)+' • '+i.r.name:'გადასახადები არ არის';}
 function renderHomeExperience(){if(!committed)return;const v=creditViewModel();$('creditVisual').innerHTML='<div class="creditHeading"><b>საკრედიტოს გამოყენება</b><button class="textButton" onclick="openPay()">დაფარვა →</button></div><div class="creditBars"><div><div class="meterLabel"><span>მიზანი · '+settings.creditTarget+'%</span><b>'+money(v.goal)+'</b></div><progress class="'+(v.overGoal?'over':'')+'" max="100" value="'+Math.min(v.goalPercent,100)+'" aria-label="სამიზნე თანხის გამოყენება"></progress><small class="'+(v.overGoal?'dangerText':'')+'">'+(v.overGoal?'მიზანს აღემატება ':'მიზნამდე დარჩა ')+money(Math.abs(v.goalRemaining))+'</small></div><div><div class="meterLabel"><span>სრული ლიმიტი</span><b>'+money(v.limit)+'</b></div><progress class="limitMeter '+(v.overLimit?'over':'')+'" max="100" value="'+Math.min(v.limitPercent,100)+'" aria-label="საკრედიტო ლიმიტის გამოყენება"></progress><small>'+v.limitPercent.toFixed(1)+'% გამოყენებული · '+(v.overLimit?'გადაჭარბება ':'თავისუფალი ')+money(Math.abs(v.limitRemaining))+'</small></div></div>';

@@ -6,3 +6,30 @@
 .settingsBase{display:flex;align-items:center;justify-content:space-between;width:100%;padding:16px;background:#f1f5fb;color:#2e527c;text-align:left;border-radius:14px;margin:12px 0 18px;cursor:pointer}.settingsBase b,.settingsBase small{display:block}.settingsBase small{font-size:11px;color:#7890ac;margin-top:5px}.settingsBase>span:last-child{font-size:24px}
 
 a.settingsBase{box-sizing:border-box;text-decoration:none}
+
+.depositAccount {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 0;
+  padding: 11px 14px;
+  border: 1px solid #cde7e3;
+  background: #f4fbfa;
+  box-shadow: none;
+  color: #165d54;
+  text-align: left;
+  cursor: pointer;
+}
+.depositAccount .accountIcon {
+  flex: none;
+  background: #e3f4f1;
+  color: #167367;
+}
+.depositLabel { flex: 1; min-width: 0; }
+.depositLabel b, .depositLabel small { display: block; }
+.depositLabel b { font-size: 14px; }
+.depositLabel small { margin-top: 3px; font-size: 11px; color: #4c6d69; }
+.depositAccount strong { font-size: clamp(15px, 4.5vw, 22px); overflow-wrap: anywhere; }
+.depositAccount .chevron { color: #477e75; }
+.depositAccount:focus-visible { outline: 2px solid #167367; outline-offset: 2px; }

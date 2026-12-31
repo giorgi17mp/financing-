@@ -135,6 +135,39 @@ test('cloud ack must match backup ID and checksum',async()=>{
  assert.equal(w.localStorage.getItem('finance_v7_cloud_ack'),JSON.parse(w.localStorage.getItem('finance_v7_mirror')).backupId);
 });
 test('account shortcuts preselect expense and direct GEL income saves without changing debit',async()=>{const {w}=await boot([sample()]);const doc=w.document;w.openAccountEntry('debit');assert.equal(doc.getElementById('entryType').value,'debit_expense');w.openAccountEntry('credit');assert.equal(doc.getElementById('entryType').value,'credit_expense');w.openAccountEntry('georgia');w.setGeorgiaType('georgia_income',doc.getElementById('accountSwitch').lastElementChild);doc.getElementById('entryDate').value='2026-11-06';doc.getElementById('entryAmount').value='30';const before=w.currentBalances();await w.saveEntry();const after=w.currentBalances();assert.equal(after.debit,before.debit);assert.equal(after.credit,before.credit);assert.equal(after.georgia,before.georgia+30);w.showPage('reports');assert.equal(doc.getElementById('homePage').hidden,true);assert.equal(doc.getElementById('reportsPage').hidden,false);assert.equal(doc.getElementById('bottomNav'),null);w.openEntry();assert.equal(doc.getElementById('accountSwitch'),null);});
+test('GEL account transfers preserve the total and round trip through the backup',async()=>{
+ const {w}=await boot([sample()]);
+ const doc=w.document;
+ const before=w.currentBalances();
+ assert.equal(before.deposit,0);
+ doc.querySelector('.depositAccount').click();
+ assert.equal(doc.getElementById('entryType').value,'georgia_deposit_add');
+ doc.getElementById('entryAmount').value='500.25';
+ await w.saveEntry();
+ const after=w.currentBalances();
+ assert.deepEqual({...after},{...before,georgia:before.georgia-500.25,deposit:500.25});
+ assert.equal(doc.getElementById('mainDeposit').textContent,'₾500.25');
+ assert.equal(doc.getElementById('mainGelTotal').textContent,w.money(before.georgia,'GEL'));
+ assert.match(doc.getElementById('overview').textContent,/ანაბარზე გადავიდა ₾500.25/);
+ const expense=doc.querySelector('#overview .summaryGrid .expense');
+ assert.equal(expense.textContent,'$0.00');
+ w.openAccountEntry('deposit');
+ doc.querySelector('[data-entry-type="georgia_deposit_return"]').click();
+ doc.getElementById('entryAmount').value='500.26';
+ await w.saveEntry();
+ assert.match(w.lastAlert,/ბალანსს აღემატება/);
+ assert.equal(w.currentBalances().deposit,500.25);
+ doc.getElementById('entryAmount').value='100.10';
+ await w.saveEntry();
+ assert.deepEqual({...w.currentBalances()},{...before,georgia:before.georgia-400.15,deposit:400.15});
+ assert.equal(doc.getElementById('mainGelTotal').textContent,w.money(before.georgia,'GEL'));
+ const backup=await w.checkedExport();
+ const {w:other}=await boot(undefined);
+ await other.restoreBackup({target:{files:[{name:backup.name,size:backup.content.length,text:async()=>backup.content}]}});
+ await other.applyImport(true);
+ assert.equal(other.document.getElementById('mainDeposit').textContent,'₾400.15');
+ assert.deepEqual({...other.currentBalances()},{...w.currentBalances()});
+});
 test('opening balance edit preserves ledger and creates restorable version',async()=>{const {w}=await boot([sample()]);w.openReconcile();for(const [id,v]of [['baseDate','2026-10-31'],['baseDebit','1000'],['baseCredit','200'],['baseGeorgia','500']])w.document.getElementById(id).value=v;await w.saveBase();const s=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(s.data.length,1);assert.deepEqual(s.base,{as_of:'2026-10-31',debit:1000,credit:200,georgia:500});assert.equal(w.currentBalances().debit,1000);await w.undoLast();const restored=JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);assert.equal(restored.data.length,1);assert.notDeepEqual(restored.base,s.base);});
 test('compact bill details mark-only cannot duplicate an existing expense',async()=>{const {w}=await boot([sample()]);w.openReminderEditor();for(const [id,val]of [['reminderName','Test rent'],['reminderDay','1'],['reminderAmount','30'],['reminderCurrency','USD']])w.document.getElementById(id).value=val;await w.saveReminderEditor();const snapshot=()=>JSON.parse(JSON.parse(w.localStorage.getItem('finance_v7_mirror')).payload);const id=snapshot().reminders[0].id,month=w.todayStr().slice(0,7);w.openReminderDetails(id,month);w.document.getElementById('billAlreadyRecorded').checked=true;w.updateBillAction();assert.equal(w.document.getElementById('billAmount').disabled,true);await w.payReminderDetail(id,month);assert.equal(snapshot().data.length,1);assert.equal(snapshot().reminderPaid[month+'-'+id].manual,true);assert.doesNotMatch(w.document.getElementById('remFeatureNext').textContent,/გადახდილია/);w.openReminderManager('paid');assert.match(w.document.getElementById('reminderManager').textContent,/Test rent/);});
 test('cloud save locks credentials while verifying and safely creates a first backup',async()=>{
@@ -328,6 +361,15 @@ test('new phone restores the cloud ledger then both devices sync offline edits a
  await old.syncCloud(true);
  assert.equal(ledger(old).data.find(x=>x.id==='test-1').amount,25);
  assert.deepEqual(ledger(old),ledger(phone));
+ const beforeDeposit=old.currentBalances();
+ phone.openAccountEntry('deposit');
+ phone.document.getElementById('entryAmount').value='250.75';
+ await phone.saveEntry();
+ await phone.syncCloud(true);
+ await old.syncCloud(true);
+ assert.deepEqual(ledger(old),ledger(phone));
+ assert.deepEqual({...old.currentBalances()},{...beforeDeposit,georgia:beforeDeposit.georgia-250.75,deposit:250.75});
+ assert.equal(old.document.getElementById('mainDeposit').textContent,'₾250.75');
  assert.match(old.document.getElementById('storageBanner').textContent,/3\/3/);
 });
 

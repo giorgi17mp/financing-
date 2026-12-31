@@ -449,7 +449,7 @@ function syncConflictValue(item,value){
   const row=state.data.find(e=>e.id===value?.entryId);
   return row?'გადახდილია · '+money(row.amount,row.type.startsWith('georgia_')?'GEL':'USD')+' · '+row.date:'გადახდილად მონიშნულია';
  }
- if(item.group==='base')return value.as_of+' · '+money(value.debit)+' / '+money(value.credit)+' / '+money(value.georgia,'GEL');
+ if(item.group==='base')return value.as_of+' · '+money(value.debit)+' / '+money(value.credit)+' / '+money(value.georgia,'GEL')+' · ანაბარი '+money(value.deposit??0,'GEL');
  return typeof value==='object'?JSON.stringify(value):String(value);
 }
 function reviewDeviceSync(){
